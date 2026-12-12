@@ -43,7 +43,7 @@ WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
 WHISPER_RTF = float(os.environ.get("WHISPER_RTF", "0.3"))
 # 預設成員（每個群組可以用「成員：A、B、C」改成自己的）
 DEFAULT_MEMBERS = [m for m in re.split(r"[、,，\s]+", os.environ.get("MEETING_MEMBERS", "陳又台、陳芷琳、吳子琪")) if m]
-WHISPER_TERMS = "LINE Bot、Gemini、RAG、Whisper、Demo、簡報、期限、決議、待辦"
+WHISPER_TERMS = "LINE Bot、Gemini、RAG、Whisper、Demo、Word、PPT、簡報、期限、決議、待辦"
 KB_LOCK = threading.Lock()          # Chroma 同一時間只讓一個執行緒寫入／查詢
 
 # 快捷按鈕（Quick Reply）：每則訊息下面都有，不用自己打指令
@@ -67,20 +67,12 @@ QUESTION_BUTTONS = [("上次決定了什麼？", "上次會議決定了什麼？
                     ("下一步要做什麼？", "下一步要做什麼？"), ("⬅️ 回主選單", "說明")]
 line.default_quick = MAIN_BUTTONS
 
-HELP = ("我是 AI 會議助手 🤖\n\n"
-        "🎙️ 傳語音訊息或音檔（.m4a、.mp3、.wav）：我會轉成逐字稿、整理成會議紀錄，完成後傳給你\n"
-        "📝 紀錄：內容……　直接把文字當會議內容整理\n"
-        "❓ 直接問問題，例如「誰負責前端？」（群組裡請 @我，或用「問」開頭、「？」結尾）\n"
-        "📋 待辦：列出還沒完成的待辦事項\n"
-        "🔁 待辦追蹤：比對最近兩次會議，上次的待辦完成了沒\n"
-        "📝 最新會議：最近一次會議的完整紀錄\n"
-        "🔍 查詢過去會議：點常見問題，或直接打字問\n"
-        "🗂️ 會議列表：最近 5 次會議\n"
-        "✏️ 修改：完成、改負責人、改期限、新增或刪除待辦\n"
-        "👥 成員：王小明、李小華　設定成員，錄音比較不會聽錯名字\n"
-        "ℹ️ 說明：顯示這段說明\n"
-        "（下面的按鈕可以直接點）\n\n"
-        "每個群組、每個人的會議紀錄分開存，不會互相查到。")
+HELP = ("🎙️ 傳語音或音檔（m4a／mp3／wav）→ 我整理成會議紀錄\n"
+        "📝 沒錄音？傳「紀錄：今天決定…」\n"
+        "❓ 直接問過去的會議，例如「誰負責簡報？」\n"
+        "📋 待辦可以一鍵打勾，✏️ 修改可以更正\n\n"
+        "其他功能都在下面的按鈕 👇")
+GROUP_TIP = "\n\n👥 在群組裡問問題請 @我，或用「問」開頭、「？」結尾；大家聊天時我不會插話。"
 
 
 # ================================================================ 核心流程（離線測試會直接呼叫）
@@ -169,6 +161,32 @@ def find_duplicate(space_id: str, transcript: str):
     return None
 
 
+def pinyin(text: str) -> str:
+    try:
+        from pypinyin import lazy_pinyin, Style
+        return " ".join(lazy_pinyin(text, style=Style.TONE))
+    except ImportError:                       # 沒裝 pypinyin 也能跑，只是少了拼音提示
+        return ""
+
+
+def analysis_hint(space_id: str) -> str:
+    """給 Gemini 的補充說明（存檔的逐字稿不加）：
+    - 錄音日期：逐字稿常只說「十二月十號」，Gemini 會自己猜年份
+    - 成員名單＋拼音：語音辨識常把名字聽成發音相近的詞（子琪→仔細、芷琳→紙陵），讓 Gemini 用發音比對更正
+    """
+    ms = get_members(space_id)
+    roster = "、".join(f"{m}（{m[1:]} {pinyin(m[1:])}）" if len(m) == 3 else m for m in ms)
+    return (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
+            f"沒說年份就用 {datetime.now():%Y} 年。\n"
+            f"與會成員（括號內是平常叫的名字和拼音）：{roster}。\n"
+            "逐字稿是語音辨識的結果，成員的名字常被寫成發音相近、但不像人名的字（例如「仔細」→子琪、「紙陵」→芷琳、"
+            "「又臺灣」→又台）。整理負責人時請遵守：\n"
+            "1. 被當成主詞去負責事情的詞，如果不是常見的人名，就用「拼音」找發音最接近的成員，改成他的全名。\n"
+            "2. 同一段話裡不同的稱呼代表不同的人，不可以把兩個不同的詞都改成同一位成員。\n"
+            "3. 原本就是正常的人名（例如「明傑」「王小明」），就算不在名單裡也要保留原名。\n"
+            "4. 不是當人名用的詞不要改。）")
+
+
 def process_transcript(space_id: str, transcript: str, source: str, stamp: str | None = None):
     """逐字稿 → Gemini 分析 → 存 JSON → 加入知識庫。回傳 (record, json_path, 各段秒數)。
 
@@ -181,15 +199,7 @@ def process_transcript(space_id: str, transcript: str, source: str, stamp: str |
         print(f"   ♊ 內容和 {dup.name} 一樣，不重複存入", flush=True)
         return MeetingRecord.model_validate(load(dup)), dup, {"分析": 0.0, "存庫": 0.0, "重複": True}
     t0 = time.time()
-    # 逐字稿常只說「十二月十號」，Gemini 會自己猜年份 → 告訴它錄音日期（存檔的逐字稿不加）
-    # 語音轉錄常把人名聽成發音相近的詞（子琪→仔細、又台→又臺灣）→ 附上成員名單，讓 Gemini 依語意更正
-    ms = get_members(space_id)
-    hint = (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
-            f"沒說年份就用 {datetime.now():%Y} 年。\n"
-            f"與會成員：{'、'.join(ms)}（也可能只叫名字：{'、'.join(given_names(ms))}）。"
-            "逐字稿是語音辨識的結果，人名常被聽成發音相近的詞；如果某個詞在句子裡明顯是當人名用"
-            "（例如當主詞去負責某件事），請改成成員名單裡發音最接近的人，負責人一律寫全名。"
-            "不是當人名用的詞不要改。）")
+    hint = analysis_hint(space_id)
     record = with_retry(analyze_with_gemini, f"{hint}\n{transcript}")
     t["分析"] = time.time() - t0
     path = save_meeting(space_id, record, transcript, source, stamp)
@@ -208,7 +218,17 @@ def ask(space_id: str, question: str) -> str:
     with KB_LOCK:
         answer = with_retry(rag_query, question, space_id=space_id)
     print(f"   🔍 RAG 查詢 {time.time() - t0:.1f}s", flush=True)
-    return plain(answer)
+    return plain(clean_refs(answer))
+
+
+def clean_refs(text: str) -> str:
+    """拿掉 RAG 回答裡的「（資料 2、資料 3）」「[資料 1]」：那是內部檢索編號，使用者看不懂。"""
+    text = re.sub(r"\[\s*資料\s*\d+\s*\]\s*[、,]?\s*", "", text or "")                        # [資料 1]、
+    text = re.sub(r"[（(]\s*資料\s*\d+(\s*[、,與和及]\s*(資料\s*)?\d+)*\s*[）)]", "", text)    # （資料 1、資料 3）
+    text = re.sub(r"資料\s*\d+(\s*[、,與和及]\s*(資料\s*)?\d+)*", "", text)                    # 裸的 資料 2、資料 3
+    text = re.sub(r"[（(]\s*(依據\s*[:：])?\s*[、，,]?\s*[）)]", "", text)                        # 剩下的（依據：）
+    text = re.sub(r"[ \t]+([，。、：；）])", r"\1", text)                                       # 「 ，」
+    return re.sub(r"[ \t]{2,}", " ", text)
 
 
 # ================================================================ 文字整理（LINE 不顯示 Markdown）
@@ -283,8 +303,8 @@ def todos_text(space_id: str) -> str:
              for no, _, _, t, m in tasks if t.get("status") != "已完成"]
     done = sum(1 for *_, t, _m in tasks if t.get("status") == "已完成")
     return ("📋 尚未完成的待辦事項\n" + ("\n".join(lines) if lines else "全部都完成了 🎉")
-            + f"\n\n（已完成 {done} 項）修改：完成 編號、改負責人 編號 名字、改期限 編號 12/14、"
-              "改內容 編號 內容、刪除待辦 編號、新增待辦 負責人 內容 期限")
+            + (f"\n\n✅ 已完成 {done} 項（沒列出，所以編號會跳號）" if done else "")
+            + "\n✏️ 要改負責人、期限請按「✏️ 修改」")
 
 
 def meetings_text(space_id: str, n: int = 5) -> str:
@@ -312,7 +332,7 @@ class TaskCheck(BaseModel):
 
 class FollowUp(BaseModel):
     checks: list[TaskCheck] = Field(description="每一項上次待辦的檢查結果")
-    new_tasks: list[str] = Field(description="本次會議新出現、上次沒有的待辦，格式「負責人：內容」")
+    new_task_nos: list[int] = Field(description="本次待辦中，真正新出現的項目編號；上次待辦的延續、完成回報都不算")
 
 
 def follow_up(space_id: str) -> str:
@@ -325,11 +345,13 @@ def follow_up(space_id: str) -> str:
         return f"上次會議「{prev.get('meeting_title', '')}」沒有待辦事項。"
     listing = "\n".join(f"{i}. {t.get('owner')}：{t.get('task')}（期限 {t.get('deadline') or '未指定'}）"
                         for i, t in enumerate(prev_tasks, 1))
-    cur_tasks = "\n".join(f"- {t.get('owner')}：{t.get('task')}" for t in cur.get("tasks", []))
+    cur_list = cur.get("tasks", [])
+    cur_tasks = "\n".join(f"{i}. {t.get('owner')}：{t.get('task')}" for i, t in enumerate(cur_list, 1))
     prompt = (
         "你是專題會議助手。請比對「上次會議的待辦」和「本次會議」的內容，"
         "判斷每一項上次待辦在本次會議中是否已完成。只能根據本次會議內容判斷，不可以猜；"
-        "本次會議沒提到就填「無法判斷」。另外列出本次會議新出現的待辦。請用繁體中文。\n\n"
+        "本次會議沒提到就填「無法判斷」。另外在本次待辦中挑出真正新出現的項目編號"
+        "（如果只是上次某項待辦的延續、或是在回報上次的待辦已完成，就不算新增）。請用繁體中文。\n\n"
         f"【上次會議：{prev.get('meeting_title')}（{prev.get('meeting_date')}）的待辦】\n{listing}\n\n"
         f"【本次會議：{cur.get('meeting_title')}（{cur.get('meeting_date')}）】\n"
         f"本次待辦：\n{cur_tasks or '（無）'}\n逐字稿：\n{cur.get('transcript', '')[:6000]}")
@@ -355,8 +377,10 @@ def follow_up(space_id: str) -> str:
     for k, emoji in (("已完成", "✅"), ("未完成", "⏳"), ("無法判斷", "❔")):
         if groups[k]:
             out.append(f"\n{emoji} {k}（{len(groups[k])}）\n" + "\n".join(groups[k]))
-    if res.new_tasks:
-        out.append(f"\n🆕 本次新增（{len(res.new_tasks)}）\n" + "\n".join(f"・{x}" for x in res.new_tasks))
+    new = [cur_list[n - 1] for n in res.new_task_nos
+           if 1 <= n <= len(cur_list) and cur_list[n - 1].get("status") != "已完成"]
+    if new:
+        out.append(f"\n🆕 本次新增（{len(new)}）\n" + "\n".join(f"・{t.get('owner')}：{t.get('task')}" for t in new))
     return plain("\n".join(out))
 
 
@@ -540,6 +564,9 @@ async def worker():
         busy["now"] = True
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         try:
+            if not ctx.is_group:                       # 一對一：等轉錄時顯示「輸入中…」（最多 60 秒）
+                await asyncio.sleep(1)                 # 等「收到」那則 reply 先送出，不然動畫會被它蓋掉
+                await line.loading(ctx.space_id, 60)
             t0 = time.time()
             transcript = await asyncio.to_thread(transcribe_file, path, ctx.space_id, stamp)
             t_tr = time.time() - t0
@@ -548,7 +575,7 @@ async def worker():
                 await line.push(ctx.space_id, "😥 這段錄音沒有聽到說話內容，請再錄一次（靠近麥克風一點）。")
                 continue
             record, _, t = await asyncio.to_thread(process_transcript, ctx.space_id, transcript, "audio", stamp)
-            await line.push(ctx.space_id, (DUP_NOTE if t.get("重複") else "") + format_record(record))
+            await line.push(ctx.space_id, (DUP_NOTE if t.get("重複") else "") + format_record(record) + NEXT_TIP)
             print(f"✅ 語音處理完成：轉錄 {t_tr:.1f}s + 分析 {t['分析']:.1f}s + 存庫 {t['存庫']:.1f}s"
                   f" = {t_tr + t['分析'] + t['存庫']:.1f}s", flush=True)
         except Exception as e:
@@ -568,6 +595,10 @@ async def worker():
 
 
 # ================================================================ LINE 事件
+def fmt_len(seconds: float) -> str:
+    return f"{seconds:.0f} 秒" if seconds < 60 else f"{seconds // 60:.0f} 分 {seconds % 60:.0f} 秒"
+
+
 async def on_audio(ctx: Ctx, path, duration_ms, name: str) -> str:
     try:
         seconds = (duration_ms or 0) / 1000 or await asyncio.to_thread(audio_seconds, path)
@@ -575,12 +606,16 @@ async def on_audio(ctx: Ctx, path, duration_ms, name: str) -> str:
         seconds = 0
     ahead = queue.qsize() + (1 if busy["now"] else 0)
     await queue.put((ctx, path, name))
-    minutes = max(1, math.ceil(seconds * WHISPER_RTF / 60 + 0.3))
-    msg = f"🎙️ 收到{name}（約 {seconds / 60:.1f} 分鐘），轉錄＋整理大約需要 {minutes} 分鐘。"
-    msg += f"\n前面還有 {ahead} 個檔案在排隊，請稍等。" if ahead else "\n馬上開始處理！"
-    return msg + "\n完成後我會把會議紀錄傳到這裡。"
+    est = seconds * WHISPER_RTF + 8                     # 轉錄＋Gemini 分析＋存庫（實測 7–14 秒的語音約 8 秒）
+    wait = f"約 {math.ceil(est / 10) * 10} 秒" if est < 60 else f"約 {math.ceil(est / 60)} 分鐘"
+    msg = f"🎙️ 收到{name}（{fmt_len(seconds)}），正在整理，{wait}後傳給你。"
+    if ahead:
+        msg += f"\n前面還有 {ahead} 個檔案在排隊，請稍等。"
+    return msg
 
 
+NEXT_TIP = "\n\n👉 點「📋 待辦」打勾，聽錯的地方按「✏️ 修改」更正"
+GREETINGS = {"你好", "您好", "哈囉", "嗨", "hi", "Hi", "hello", "Hello", "安安", "早安", "午安", "晚安"}
 DUP_NOTE = "♊ 這段內容之前已經存過了，沒有重複存入。以下是原本的紀錄：\n\n"
 RECORD_RE = re.compile(r"^紀錄\s*[:：]?\s*", re.S)
 
@@ -588,7 +623,9 @@ RECORD_RE = re.compile(r"^紀錄\s*[:：]?\s*", re.S)
 async def on_text(ctx: Ctx, text: str):
     t = text.strip()
     if t in ("說明", "/help", "help", "使用說明"):
-        return HELP
+        return "我是 AI 會議助手 🤖\n\n" + HELP + (GROUP_TIP if ctx.is_group else "")
+    if t in GREETINGS:
+        return "嗨 👋 我是 AI 會議助手！\n\n" + HELP
     if t in ("待辦", "代辦"):
         return todos_reply(ctx.space_id)
     if t == "會議列表":
@@ -616,7 +653,7 @@ async def on_text(ctx: Ctx, text: str):
         if len(body) < 10:
             return "請在「紀錄：」後面貼上會議內容，例如：\n紀錄：今天決定下週三交報告，又台負責簡報。"
         record, _, t2 = await asyncio.to_thread(process_transcript, ctx.space_id, body, "text")
-        return (DUP_NOTE if t2.get("重複") else "") + format_record(record)
+        return (DUP_NOTE if t2.get("重複") else "") + format_record(record) + NEXT_TIP
     if ctx.is_group and not (ctx.mentioned or t.startswith("問") or t.endswith(("?", "？"))):
         return None                                   # 群組裡的一般聊天不回
     question = re.sub(r"^問\s*[:：]?\s*", "", t)
@@ -624,11 +661,11 @@ async def on_text(ctx: Ctx, text: str):
 
 
 async def on_follow(ctx: Ctx):
-    return "嗨！謝謝你加我好友 👋\n\n" + HELP
+    return "嗨！謝謝你加我好友 👋 我是 AI 會議助手。\n\n" + HELP
 
 
 async def on_join(ctx: Ctx):
-    return "大家好！我是 AI 會議助手 👋\n\n" + HELP
+    return "大家好！我是 AI 會議助手 👋\n\n" + HELP + GROUP_TIP
 
 
 app = make_line_app(on_text, on_audio, "AI 會議助手 Bot", on_follow=on_follow, on_join=on_join,

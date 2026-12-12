@@ -56,4 +56,6 @@ LINE Developers → Messaging API → Webhook URL 填 `https://你的網域/call
 
 ```bash
 python -m tests.test_offline     # 不經過 LINE 跑完整流程，結果存到 docs/test_offline_result.txt
+python -m tests.demo_sim         # Demo 彩排：模擬 LINE 事件（簽章、一對一、群組、錯誤情況），不用推播額度
+                                 # 每一則回覆和按鈕存到 docs/demo_rehearsal.md
 ```

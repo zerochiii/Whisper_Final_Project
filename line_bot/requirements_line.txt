@@ -5,3 +5,4 @@ fastapi
 uvicorn[standard]
 line-bot-sdk>=3.28
 httpx
+pypinyin          # 人名拼音提示（沒裝也能跑）

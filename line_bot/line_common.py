@@ -166,7 +166,8 @@ class LineClient:
             msgs = [TextMessage(text=x) if isinstance(x, str) else x for x in out][:5]
         if quick and isinstance(msgs[-1], TextMessage):
             msgs[-1].quick_reply = QuickReply(items=[
-                QuickReplyItem(action=MessageAction(label=label[:20], text=text)) for label, text in quick[:13]])
+                QuickReplyItem(action=MessageAction(label=label if len(label) <= 20 else label[:19] + "…", text=text))
+                for label, text in quick[:13]])
         return msgs
 
     async def reply(self, token: str, out) -> None:
