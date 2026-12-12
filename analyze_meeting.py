@@ -55,7 +55,6 @@ def read_transcript(file_path: str) -> str:
 
 # =========================
 # 3. 建立 Prompt
-# =========================
 
 def build_prompt(transcript: str) -> str:
     return f"""
