@@ -49,7 +49,9 @@ LINE Developers → Messaging API → Webhook URL 填 `https://你的網域/call
 | `GEMINI_API_KEY` | — | 必填 |
 | `LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN` | — | 必填 |
 | `BOT_PORT` | 8000 | ngrok 要轉到同一個 port |
-| `WHISPER_MODEL` | small | 改 `medium` 比較準但比較慢 |
+| `WHISPER_MODEL` | medium | 本人錄音實測比 small 準很多；第一次要下載約 1.5 GB |
+| `WHISPER_DEVICE` | mps | Apple 晶片加速（medium 21 秒錄音：CPU 12.4 秒 → MPS 5.5 秒），失敗自動改 CPU；非 Mac 設 `cpu` |
+| `RAG_K` | 8 | 問答時取幾筆相關資料 |
 | `MEETING_MEMBERS` | 陳又台、陳芷琳、吳子琪 | 沒用「成員：」設定時的預設成員 |
 
 ## 測試
