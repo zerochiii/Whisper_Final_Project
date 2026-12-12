@@ -38,12 +38,17 @@ from memory_store import add_meeting, delete_meeting, get_vectorstore  # noqa: E
 from rag_query import query as rag_query                         # noqa: E402
 
 DATA_DIR = ROOT / "data"
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+# 實測本人 21 秒錄音：small 把「子琪」聽成「只需要」，Gemini 0/3 分對負責人；medium 3/3（docs/測試紀錄.md）
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "medium")
+# Apple 晶片用 MPS 加速（medium：CPU 12.4 秒 → MPS 5.5 秒）；MPS 失敗會自動改回 CPU
+WHISPER_DEVICE = os.environ.get("WHISPER_DEVICE", "mps")
 # 轉錄時間 ÷ 音檔長度（Mac CPU + int8 + small 實測值，見 docs/測試紀錄.md），用來估計要等幾分鐘
-WHISPER_RTF = float(os.environ.get("WHISPER_RTF", "0.3"))
+WHISPER_RTF = float(os.environ.get("WHISPER_RTF", "0.4"))
 # 預設成員（每個群組可以用「成員：A、B、C」改成自己的）
 DEFAULT_MEMBERS = [m for m in re.split(r"[、,，\s]+", os.environ.get("MEETING_MEMBERS", "陳又台、陳芷琳、吳子琪")) if m]
 WHISPER_TERMS = "LINE Bot、Gemini、RAG、Whisper、Demo、Word、PPT、簡報、期限、決議、待辦"
+# RAG 取幾筆：原本 4 筆，實測問「Demo 什麼時候要練習」正確資料排第 5 被漏掉 → LINE Bot 用 8 筆
+RAG_K = int(os.environ.get("RAG_K", "8"))
 KB_LOCK = threading.Lock()          # Chroma 同一時間只讓一個執行緒寫入／查詢
 
 # 快捷按鈕（Quick Reply）：每則訊息下面都有，不用自己打指令
@@ -99,24 +104,31 @@ def set_members(space_id: str, members: list[str]) -> None:
 
 
 def given_names(members: list[str]) -> list[str]:
-    """開會時大家只叫名字：陳又台 → 又台。"""
-    return [m[1:] for m in members if len(m) == 3]
+    """開會時大家只叫名字：陳又台 → 又台（本來就只設名字「又台」的照原樣）。"""
+    return [m[1:] if len(m) == 3 else m for m in members]
 
 
 def whisper_prompt(space_id: str) -> str:
     """Whisper 的提示：全名＋名字＋專有名詞，small 模型比較不會把「芷琳」聽成「紙陵」。"""
     ms = get_members(space_id)
-    who = f"與會者：{'、'.join(ms)}，平常叫他們{'、'.join(given_names(ms))}。" if ms else ""
+    nick = given_names(ms)
+    who = (f"與會者：{'、'.join(ms)}" + (f"，平常叫他們{'、'.join(nick)}" if nick != ms else "") + "。") if ms else ""
     return os.environ.get("WHISPER_PROMPT") or (
         f"以下是一段中文會議錄音，請依照實際語音內容轉錄，不要摘要或改寫。{who}常見詞：{WHISPER_TERMS}。")
 
 
 def transcribe_file(path, space_id: str, stamp: str) -> str:
-    """沿用 transcribe.py：Mac 沒有 CUDA，會自動用 CPU + int8。"""
+    """沿用 transcribe.py 的 transcribe_audio()（非 CUDA 裝置用 int8）。先用 WHISPER_DEVICE，失敗改 CPU。"""
     from transcribe import transcribe_audio
     out = space_dir(space_id) / f"transcript_{stamp}.txt"
-    return transcribe_audio(audio_path=str(path), output_path=str(out), model_size=WHISPER_MODEL,
-                            custom_prompt=whisper_prompt(space_id), device="cpu")
+    kw = dict(audio_path=str(path), output_path=str(out), model_size=WHISPER_MODEL,
+              custom_prompt=whisper_prompt(space_id))
+    if WHISPER_DEVICE != "cpu":
+        try:
+            return transcribe_audio(**kw, device=WHISPER_DEVICE)
+        except Exception as e:
+            print(f"   ⚠ {WHISPER_DEVICE} 轉錄失敗（{type(e).__name__}），改用 CPU", flush=True)
+    return transcribe_audio(**kw, device="cpu")
 
 
 def is_busy_error(e: Exception) -> bool:
@@ -179,7 +191,7 @@ def analysis_hint(space_id: str) -> str:
                  f"沒說年份就用 {datetime.now():%Y} 年。）")
     if not ms:
         return date_hint
-    roster = "、".join(f"{m}（{m[1:]} {pinyin(m[1:])}）" if len(m) == 3 else m for m in ms)
+    roster = "、".join(f"{m}（{m[1:]} {pinyin(m[1:])}）" if len(m) == 3 else f"{m}（{pinyin(m)}）" for m in ms)
     return (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
             f"沒說年份就用 {datetime.now():%Y} 年。\n"
             f"與會成員（括號內是平常叫的名字和拼音）：{roster}。\n"
@@ -220,7 +232,7 @@ def ask(space_id: str, question: str) -> str:
         return "這裡還沒有會議紀錄喔！傳語音訊息、音檔，或「紀錄：…」給我，就會開始建立。"
     t0 = time.time()
     with KB_LOCK:
-        answer = with_retry(rag_query, question, space_id=space_id)
+        answer = with_retry(rag_query, question, space_id=space_id, k=RAG_K)
     print(f"   🔍 RAG 查詢 {time.time() - t0:.1f}s", flush=True)
     return plain(clean_refs(answer))
 
@@ -241,7 +253,7 @@ def plain(text: str) -> str:
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text or "")
     text = re.sub(r"^#{1,6}\s*", "", text, flags=re.M)
     text = re.sub(r"^\s*[-*]\s+", "・", text, flags=re.M)
-    return text.replace("`", "").strip()
+    return text.replace("`", "").replace("*", "").strip()
 
 
 def format_record(r: MeetingRecord) -> str:
@@ -566,7 +578,7 @@ async def start_worker():
     global queue
     queue = asyncio.Queue()
     asyncio.create_task(worker())
-    print(f"🎙️ 轉錄佇列已啟動（Whisper 模型：{WHISPER_MODEL}，CPU + int8）", flush=True)
+    print(f"🎙️ 轉錄佇列已啟動（Whisper 模型：{WHISPER_MODEL}，{WHISPER_DEVICE} + int8，失敗改 CPU）", flush=True)
 
 
 async def worker():
