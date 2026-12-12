@@ -47,7 +47,8 @@ WHISPER_TERMS = "LINE Bot、Gemini、RAG、Whisper、Demo、簡報、期限、�
 KB_LOCK = threading.Lock()          # Chroma 同一時間只讓一個執行緒寫入／查詢
 
 # 快捷按鈕（Quick Reply）：每則訊息下面都有，不用自己打指令
-MAIN_BUTTONS = [("📝 最新會議", "最新會議"), ("📋 待辦", "待辦"), ("🔍 查詢過去會議", "查詢過去會議"),
+MAIN_BUTTONS = [("📝 最新會議", "最新會議"), ("📋 待辦", "待辦"), ("🔁 上次待辦完成了嗎", "待辦追蹤"),
+                ("🔍 查詢過去會議", "查詢過去會議"),
                 ("🗂️ 會議列表", "會議列表"), ("✏️ 修改", "修改"), ("👥 成員", "成員"), ("ℹ️ 說明", "說明")]
 EDIT_HELP = ("✏️ 修改會議紀錄（編號看「📋 待辦」）\n"
              "・完成 3　／　未完成 3\n"
@@ -71,6 +72,7 @@ HELP = ("我是 AI 會議助手 🤖\n\n"
         "📝 紀錄：內容……　直接把文字當會議內容整理\n"
         "❓ 直接問問題，例如「誰負責前端？」（群組裡請用「問」開頭或「？」結尾）\n"
         "📋 待辦：列出還沒完成的待辦事項\n"
+        "🔁 待辦追蹤：比對最近兩次會議，上次的待辦完成了沒\n"
         "📝 最新會議：最近一次會議的完整紀錄\n"
         "🔍 查詢過去會議：點常見問題，或直接打字問\n"
         "🗂️ 會議列表：最近 5 次會議\n"
@@ -283,6 +285,66 @@ def meetings_text(space_id: str, n: int = 5) -> str:
                      f"   {m.get('meeting_date') or '日期未指定'}｜待辦 {len(m.get('tasks', []))} 項"
                      f"｜{'語音' if m.get('source') == 'audio' else '文字'}")
     return f"🗂️ 最近 {len(files)} 次會議\n" + "\n".join(lines)
+
+
+# ================================================================ 上次的待辦完成了嗎？（B2）
+from pydantic import BaseModel, Field                     # noqa: E402
+
+
+class TaskCheck(BaseModel):
+    no: int = Field(description="上次待辦的編號")
+    result: str = Field(description="已完成、未完成、無法判斷 三選一")
+    evidence: str = Field(description="本次會議逐字稿或待辦中的簡短依據；無法判斷就寫「本次會議沒有提到」")
+
+
+class FollowUp(BaseModel):
+    checks: list[TaskCheck] = Field(description="每一項上次待辦的檢查結果")
+    new_tasks: list[str] = Field(description="本次會議新出現、上次沒有的待辦，格式「負責人：內容」")
+
+
+def follow_up(space_id: str) -> str:
+    files = list_meeting_files(space_id)
+    if len(files) < 2:
+        return "至少要有兩次會議紀錄，才能比對上次的待辦喔！"
+    cur, prev = load(files[0]), load(files[1])
+    prev_tasks = prev.get("tasks", [])
+    if not prev_tasks:
+        return f"上次會議「{prev.get('meeting_title', '')}」沒有待辦事項。"
+    listing = "\n".join(f"{i}. {t.get('owner')}：{t.get('task')}（期限 {t.get('deadline') or '未指定'}）"
+                        for i, t in enumerate(prev_tasks, 1))
+    cur_tasks = "\n".join(f"- {t.get('owner')}：{t.get('task')}" for t in cur.get("tasks", []))
+    prompt = (
+        "你是專題會議助手。請比對「上次會議的待辦」和「本次會議」的內容，"
+        "判斷每一項上次待辦在本次會議中是否已完成。只能根據本次會議內容判斷，不可以猜；"
+        "本次會議沒提到就填「無法判斷」。另外列出本次會議新出現的待辦。請用繁體中文。\n\n"
+        f"【上次會議：{prev.get('meeting_title')}（{prev.get('meeting_date')}）的待辦】\n{listing}\n\n"
+        f"【本次會議：{cur.get('meeting_title')}（{cur.get('meeting_date')}）】\n"
+        f"本次待辦：\n{cur_tasks or '（無）'}\n逐字稿：\n{cur.get('transcript', '')[:6000]}")
+    from google import genai
+    from analyze_meeting import get_gemini_api_key
+    client = genai.Client(api_key=get_gemini_api_key())
+    t0 = time.time()
+    r = with_retry(client.models.generate_content, model="gemini-3.5-flash-lite", contents=prompt,
+                   config={"response_mime_type": "application/json", "response_schema": FollowUp})
+    res: FollowUp = r.parsed or FollowUp.model_validate_json(r.text)
+    print(f"   🔁 待辦比對 {time.time() - t0:.1f}s", flush=True)
+    groups = {"已完成": [], "未完成": [], "無法判斷": []}
+    by_no = {c.no: c for c in res.checks}
+    for i, t in enumerate(prev_tasks, 1):
+        c = by_no.get(i)
+        if t.get("status") == "已完成":                  # 手動標成已完成的，以人工為準
+            result, ev = "已完成", "已手動標記完成"
+        else:
+            result, ev = (c.result, c.evidence) if c and c.result in groups else ("無法判斷", "本次會議沒有提到")
+        groups[result].append(f"・{t.get('owner')}：{t.get('task')}\n  └ {ev}")
+    out = [f"🔁 上次待辦追蹤\n上次：{prev.get('meeting_title')}（{prev.get('meeting_date') or '未指定'}）\n"
+           f"本次：{cur.get('meeting_title')}（{cur.get('meeting_date') or '未指定'}）"]
+    for k, emoji in (("已完成", "✅"), ("未完成", "⏳"), ("無法判斷", "❔")):
+        if groups[k]:
+            out.append(f"\n{emoji} {k}（{len(groups[k])}）\n" + "\n".join(groups[k]))
+    if res.new_tasks:
+        out.append(f"\n🆕 本次新增（{len(res.new_tasks)}）\n" + "\n".join(f"・{x}" for x in res.new_tasks))
+    return plain("\n".join(out))
 
 
 # ================================================================ 修改會議紀錄與待辦（B0）
@@ -519,6 +581,8 @@ async def on_text(ctx: Ctx, text: str):
     if t in ("查詢過去會議", "查詢", "問問題"):
         tip = "請點下面的常見問題，或直接打字問我" + ("（群組裡請用「問」開頭或「？」結尾）" if ctx.is_group else "") + "："
         return tip, QUESTION_BUTTONS
+    if t in ("待辦追蹤", "上次待辦", "上次的待辦完成了嗎？", "上次的待辦完成了嗎"):
+        return await asyncio.to_thread(follow_up, ctx.space_id)
     if t in ("修改", "修改說明", "編輯"):
         return EDIT_HELP, [("📋 待辦", "待辦"), ("🗑️ 刪除上一筆", "刪除上一筆"), ("⬅️ 回主選單", "說明")]
     edited = await asyncio.to_thread(handle_edit, ctx, t)
