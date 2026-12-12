@@ -150,10 +150,34 @@ def save_meeting(space_id: str, record: MeetingRecord, transcript: str, source: 
     return path
 
 
+def transcript_key(text: str) -> str:
+    """比對用：拿掉時間戳記、標點、空白。"""
+    text = re.sub(r"\[\d+\.\d+s\s*-\s*\d+\.\d+s\]", "", text or "")
+    return re.sub(r"[\W_]+", "", text)
+
+
+def find_duplicate(space_id: str, transcript: str):
+    """A2：同一個空間已經有一模一樣的逐字稿（同一個音檔傳兩次、同一段文字貼兩次）就回傳那個檔案。"""
+    key = transcript_key(transcript)
+    if not key:
+        return None
+    for f in list_meeting_files(space_id):
+        if transcript_key(load(f).get("transcript", "")) == key:
+            return f
+    return None
+
+
 def process_transcript(space_id: str, transcript: str, source: str, stamp: str | None = None):
-    """逐字稿 → Gemini 分析 → 存 JSON → 加入知識庫。回傳 (record, json_path, 各段秒數)。"""
+    """逐字稿 → Gemini 分析 → 存 JSON → 加入知識庫。回傳 (record, json_path, 各段秒數)。
+
+    已經存過一模一樣的內容就不再分析、不重複存入，t["重複"] = True。
+    """
     stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
     t = {}
+    dup = find_duplicate(space_id, transcript)
+    if dup:
+        print(f"   ♊ 內容和 {dup.name} 一樣，不重複存入", flush=True)
+        return MeetingRecord.model_validate(load(dup)), dup, {"分析": 0.0, "存庫": 0.0, "重複": True}
     t0 = time.time()
     # 逐字稿常只說「十二月十號」，Gemini 會自己猜年份 → 告訴它錄音日期（存檔的逐字稿不加）
     # 語音轉錄常把人名聽成發音相近的詞（子琪→仔細、又台→又臺灣）→ 附上成員名單，讓 Gemini 依語意更正
@@ -445,7 +469,7 @@ async def worker():
                 await line.push(ctx.space_id, "😥 這段錄音沒有聽到說話內容，請再錄一次（靠近麥克風一點）。")
                 continue
             record, _, t = await asyncio.to_thread(process_transcript, ctx.space_id, transcript, "audio", stamp)
-            await line.push(ctx.space_id, format_record(record))
+            await line.push(ctx.space_id, (DUP_NOTE if t.get("重複") else "") + format_record(record))
             print(f"✅ 語音處理完成：轉錄 {t_tr:.1f}s + 分析 {t['分析']:.1f}s + 存庫 {t['存庫']:.1f}s"
                   f" = {t_tr + t['分析'] + t['存庫']:.1f}s", flush=True)
         except Exception as e:
@@ -478,6 +502,7 @@ async def on_audio(ctx: Ctx, path, duration_ms, name: str) -> str:
     return msg + "\n完成後我會把會議紀錄傳到這裡。"
 
 
+DUP_NOTE = "♊ 這段內容之前已經存過了，沒有重複存入。以下是原本的紀錄：\n\n"
 RECORD_RE = re.compile(r"^紀錄\s*[:：]?\s*", re.S)
 
 
@@ -509,8 +534,8 @@ async def on_text(ctx: Ctx, text: str):
         body = RECORD_RE.sub("", t, count=1).strip()
         if len(body) < 10:
             return "請在「紀錄：」後面貼上會議內容，例如：\n紀錄：今天決定下週三交報告，又台負責簡報。"
-        record, _, _ = await asyncio.to_thread(process_transcript, ctx.space_id, body, "text")
-        return format_record(record)
+        record, _, t2 = await asyncio.to_thread(process_transcript, ctx.space_id, body, "text")
+        return (DUP_NOTE if t2.get("重複") else "") + format_record(record)
     if ctx.is_group and not (t.startswith("問") or t.endswith(("?", "？"))):
         return None                                   # 群組裡的一般聊天不回
     question = re.sub(r"^問\s*[:：]?\s*", "", t)
