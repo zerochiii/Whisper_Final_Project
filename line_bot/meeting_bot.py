@@ -106,9 +106,9 @@ def given_names(members: list[str]) -> list[str]:
 def whisper_prompt(space_id: str) -> str:
     """Whisper 的提示：全名＋名字＋專有名詞，small 模型比較不會把「芷琳」聽成「紙陵」。"""
     ms = get_members(space_id)
+    who = f"與會者：{'、'.join(ms)}，平常叫他們{'、'.join(given_names(ms))}。" if ms else ""
     return os.environ.get("WHISPER_PROMPT") or (
-        "以下是一段中文會議錄音，請依照實際語音內容轉錄，不要摘要或改寫。"
-        f"與會者：{'、'.join(ms)}，平常叫他們{'、'.join(given_names(ms))}。常見詞：{WHISPER_TERMS}。")
+        f"以下是一段中文會議錄音，請依照實際語音內容轉錄，不要摘要或改寫。{who}常見詞：{WHISPER_TERMS}。")
 
 
 def transcribe_file(path, space_id: str, stamp: str) -> str:
@@ -175,6 +175,10 @@ def analysis_hint(space_id: str) -> str:
     - 成員名單＋拼音：語音辨識常把名字聽成發音相近的詞（子琪→仔細、芷琳→紙陵），讓 Gemini 用發音比對更正
     """
     ms = get_members(space_id)
+    date_hint = (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
+                 f"沒說年份就用 {datetime.now():%Y} 年。）")
+    if not ms:
+        return date_hint
     roster = "、".join(f"{m}（{m[1:]} {pinyin(m[1:])}）" if len(m) == 3 else m for m in ms)
     return (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
             f"沒說年份就用 {datetime.now():%Y} 年。\n"
@@ -399,19 +403,26 @@ def norm_date(s: str) -> str:
     return f"{y:04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
 
 
+def remove_from_kb(space_id: str, path) -> int:
+    """把這場會議從知識庫刪掉（呼叫前要拿 KB_LOCK）。
+    較早存入的資料沒有 source 欄位 → 改用 空間＋標題＋日期 找。"""
+    n = delete_meeting(str(path), space_id=space_id)
+    if n == 0:
+        m = load(path)
+        db = get_vectorstore()
+        where = {"$and": [{"space_id": space_id}, {"title": m.get("meeting_title", "")},
+                          {"date": m.get("meeting_date") or "unknown"}]}
+        ids = db._collection.get(where=where)["ids"]
+        if ids:
+            db._collection.delete(ids=ids)
+        n = len(ids)
+    return n
+
+
 def reindex(space_id: str, path) -> None:
     """JSON 改過之後：刪掉知識庫裡這場會議的舊資料，再重新存入，RAG 才會查到新內容。"""
     with KB_LOCK:
-        n = delete_meeting(str(path), space_id=space_id)
-        if n == 0:          # 舊資料沒有 source 欄位 → 改用 空間＋標題＋日期 找
-            m = load(path)
-            db = get_vectorstore()
-            where = {"$and": [{"space_id": space_id}, {"title": m.get("meeting_title", "")},
-                              {"date": m.get("meeting_date") or "unknown"}]}
-            ids = db._collection.get(where=where)["ids"]
-            if ids:
-                db._collection.delete(ids=ids)
-            n = len(ids)
+        n = remove_from_kb(space_id, path)
         added = with_retry(add_meeting, str(path), space_id=space_id)
     print(f"   ♻️ 重建知識庫：刪 {n} 筆、加 {added} 筆 → {path.name}", flush=True)
 
@@ -509,7 +520,7 @@ def confirm_delete(space_id: str) -> str:
         return "沒有等待刪除的會議（或已超過 2 分鐘），請重新按「刪除上一筆」。"
     m = load(path)
     with KB_LOCK:
-        n = delete_meeting(str(path), space_id=space_id)
+        n = remove_from_kb(space_id, path)
     path.unlink()
     print(f"   🗑️ 刪除會議 {path.name}（知識庫 {n} 筆）", flush=True)
     return f"🗑️ 已刪除「{m.get('meeting_title', '未命名會議')}」"
@@ -645,7 +656,15 @@ async def on_text(ctx: Ctx, text: str):
     if t.startswith("成員"):
         names = [n for n in re.split(r"[、,，\s]+", re.sub(r"^成員\s*[:：]?", "", t)) if n]
         if not names:
-            return "目前的成員：" + "、".join(get_members(ctx.space_id)) + "\n要修改請傳「成員：王小明、李小華」"
+            ms = get_members(ctx.space_id)
+            return (("目前的成員：" + "、".join(ms)) if ms else "目前沒有設定成員") + \
+                "\n要修改請傳「成員：王小明、李小華」，改回預設傳「成員：預設」"
+        if names[0] in ("無", "沒有", "清除", "清空", "none", "預設"):
+            if names[0] == "預設":
+                (space_dir(ctx.space_id) / "members.json").unlink(missing_ok=True)
+                return "好的 👍 成員改回預設：" + "、".join(DEFAULT_MEMBERS)
+            set_members(ctx.space_id, [])
+            return "好的 👍 已清空成員名單，錄音時不會特別更正人名。\n要設定請傳「成員：王小明、李小華」"
         set_members(ctx.space_id, names)
         return "好的 👍 這裡的成員設定為：" + "、".join(names) + "\n之後的錄音會優先辨識這些名字。"
     if t.startswith("紀錄"):
