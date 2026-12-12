@@ -1,0 +1,277 @@
+"""AI 會議助手 LINE Bot（NLP 期末專題新增）。
+
+    cd Whisper_Final_Project
+    python -m line_bot.meeting_bot            # 另開終端機：ngrok http 8000
+
+功能：
+  1. 傳語音訊息或音檔（.m4a/.mp3/.wav）→ faster-whisper 轉逐字稿 → Gemini 整理會議紀錄
+     → 存 JSON → 加入知識庫 → 用 Push 傳「摘要＋決議＋待辦」
+  2. 「紀錄：今天討論了…」→ 不用錄音，直接把文字當逐字稿分析（Demo 備案）
+  3. 一般問題 → RAG 只查「這個群組／這個人自己」的會議紀錄
+     （群組裡只回答「問」開頭或「？」結尾的訊息，避免每句聊天都插話）
+  4. 指令：待辦、會議列表、說明（/help）
+
+沿用人工智慧導論期末專題（陳又台、陳芷琳、張瀧予）的模組：
+  transcribe.py（轉錄）、analyze_meeting.py（Gemini 結構化）、memory_store.py / rag_query.py（RAG，張瀧予）
+LINE 骨架改寫自 NLP 第 13 週作業（line_common.py）。
+
+環境變數（.env）：
+  GEMINI_API_KEY、LINE_CHANNEL_SECRET、LINE_CHANNEL_ACCESS_TOKEN
+  BOT_PORT（預設 8000）、WHISPER_MODEL（預設 small，可改 medium）
+"""
+
+import asyncio
+import json
+import math
+import os
+import re
+import threading
+import time
+from datetime import datetime
+
+from line_bot.line_common import ROOT, Ctx, line, make_line_app, run_bot
+
+os.chdir(ROOT)                      # memory_store 用相對路徑 ./chroma_db，一律從專案根目錄執行
+
+from analyze_meeting import MeetingRecord, analyze_with_gemini  # noqa: E402
+from memory_store import add_meeting                             # noqa: E402
+from rag_query import query as rag_query                         # noqa: E402
+
+DATA_DIR = ROOT / "data"
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+# 轉錄時間 ÷ 音檔長度（Mac CPU + int8 + small 實測值，見 docs/測試紀錄.md），用來估計要等幾分鐘
+WHISPER_RTF = float(os.environ.get("WHISPER_RTF", "0.5"))
+KB_LOCK = threading.Lock()          # Chroma 同一時間只讓一個執行緒寫入／查詢
+
+HELP = ("我是 AI 會議助手 🤖\n\n"
+        "🎙️ 傳語音訊息或音檔（.m4a、.mp3、.wav）：我會轉成逐字稿、整理成會議紀錄，完成後傳給你\n"
+        "📝 紀錄：內容……　直接把文字當會議內容整理\n"
+        "❓ 直接問問題，例如「誰負責前端？」（群組裡請用「問」開頭或「？」結尾）\n"
+        "📋 待辦：列出還沒完成的待辦事項\n"
+        "🗂️ 會議列表：最近 5 次會議\n"
+        "ℹ️ 說明：顯示這段說明\n\n"
+        "每個群組、每個人的會議紀錄分開存，不會互相查到。")
+
+
+# ================================================================ 核心流程（離線測試會直接呼叫）
+def space_dir(space_id: str):
+    d = DATA_DIR / space_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def audio_seconds(path) -> float:
+    """音檔長度（秒）。faster-whisper 已經裝了 PyAV，直接拿來讀。"""
+    import av
+    with av.open(str(path)) as f:
+        return (f.duration or 0) / 1_000_000
+
+
+def transcribe_file(path, space_id: str, stamp: str) -> str:
+    """沿用 transcribe.py：Mac 沒有 CUDA，會自動用 CPU + int8。"""
+    from transcribe import transcribe_audio
+    out = space_dir(space_id) / f"transcript_{stamp}.txt"
+    return transcribe_audio(audio_path=str(path), output_path=str(out), model_size=WHISPER_MODEL, device="cpu")
+
+
+def is_busy_error(e: Exception) -> bool:
+    msg = str(e)
+    return any(k in msg for k in ("503", "UNAVAILABLE", "high demand", "429", "RESOURCE_EXHAUSTED"))
+
+
+def with_retry(fn, *args, tries: int = 3, **kw):
+    """Gemini 忙碌（503／429）時等一下再試：2、4 秒。"""
+    for i in range(tries):
+        try:
+            return fn(*args, **kw)
+        except Exception as e:
+            if i == tries - 1 or not is_busy_error(e):
+                raise
+            print(f"   Gemini 忙碌，{2 * (i + 1)} 秒後重試（{type(e).__name__}）", flush=True)
+            time.sleep(2 * (i + 1))
+
+
+def save_meeting(space_id: str, record: MeetingRecord, transcript: str, source: str, stamp: str):
+    data = {**record.model_dump(), "transcript": transcript, "source": source,
+            "space_id": space_id, "created_at": datetime.now().isoformat(timespec="seconds")}
+    path = space_dir(space_id) / f"meeting_{stamp}.json"
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def process_transcript(space_id: str, transcript: str, source: str, stamp: str | None = None):
+    """逐字稿 → Gemini 分析 → 存 JSON → 加入知識庫。回傳 (record, json_path, 各段秒數)。"""
+    stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    t = {}
+    t0 = time.time()
+    record = with_retry(analyze_with_gemini, transcript)
+    t["分析"] = time.time() - t0
+    path = save_meeting(space_id, record, transcript, source, stamp)
+    t0 = time.time()
+    with KB_LOCK:
+        n = with_retry(add_meeting, str(path), space_id=space_id)
+    t["存庫"] = time.time() - t0
+    print(f"   🧠 分析 {t['分析']:.1f}s、存庫 {t['存庫']:.1f}s（{n} 筆）→ {path.relative_to(ROOT)}", flush=True)
+    return record, path, t
+
+
+def ask(space_id: str, question: str) -> str:
+    if not list_meeting_files(space_id):
+        return "這裡還沒有會議紀錄喔！傳語音訊息、音檔，或「紀錄：…」給我，就會開始建立。"
+    t0 = time.time()
+    with KB_LOCK:
+        answer = with_retry(rag_query, question, space_id=space_id)
+    print(f"   🔍 RAG 查詢 {time.time() - t0:.1f}s", flush=True)
+    return plain(answer)
+
+
+# ================================================================ 文字整理（LINE 不顯示 Markdown）
+def plain(text: str) -> str:
+    """拿掉 Markdown 符號：**粗體**、# 標題、- 清單、`程式碼`。"""
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text or "")
+    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.M)
+    text = re.sub(r"^\s*[-*]\s+", "・", text, flags=re.M)
+    return text.replace("`", "").strip()
+
+
+def format_record(r: MeetingRecord) -> str:
+    lines = [f"📝 {r.meeting_title}", f"日期：{r.meeting_date or '未指定'}", "", r.one_sentence_summary, "",
+             "【重點】", *[f"・{p}" for p in r.summary_points], "", "【決議】"]
+    lines += [f"・{d.decision}" for d in r.decisions] or ["・（沒有明確決議）"]
+    lines += ["", "【待辦】"]
+    lines += [f"・{t.owner}：{t.task}（期限：{t.deadline or '未指定'}）" for t in r.tasks] or ["・（沒有明確待辦）"]
+    return plain("\n".join(lines))
+
+
+def list_meeting_files(space_id: str):
+    d = DATA_DIR / space_id
+    return sorted(d.glob("meeting_*.json"), reverse=True) if d.is_dir() else []
+
+
+def load(path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def todos_text(space_id: str) -> str:
+    files = list_meeting_files(space_id)
+    if not files:
+        return "這裡還沒有會議紀錄喔！"
+    lines = []
+    for f in files:
+        m = load(f)
+        for t in m.get("tasks", []):
+            if t.get("status") != "已完成":
+                lines.append(f"・{t.get('owner', '未指定')}：{t.get('task', '')}"
+                             f"（期限：{t.get('deadline') or '未指定'}，{t.get('status', '待確認')}）"
+                             f"〔{m.get('meeting_date') or m.get('created_at', '')[:10]}〕")
+    return "📋 尚未完成的待辦事項\n" + ("\n".join(lines) if lines else "全部都完成了 🎉")
+
+
+def meetings_text(space_id: str, n: int = 5) -> str:
+    files = list_meeting_files(space_id)[:n]
+    if not files:
+        return "這裡還沒有會議紀錄喔！"
+    lines = []
+    for i, f in enumerate(files, 1):
+        m = load(f)
+        lines.append(f"{i}. {m.get('meeting_title', '未命名會議')}\n"
+                     f"   {m.get('meeting_date') or '日期未指定'}｜待辦 {len(m.get('tasks', []))} 項"
+                     f"｜{'語音' if m.get('source') == 'audio' else '文字'}")
+    return f"🗂️ 最近 {len(files)} 次會議\n" + "\n".join(lines)
+
+
+# ================================================================ 轉錄佇列（一次只轉一個）
+queue: asyncio.Queue | None = None
+busy = {"now": False}
+
+
+async def start_worker():
+    global queue
+    queue = asyncio.Queue()
+    asyncio.create_task(worker())
+    print(f"🎙️ 轉錄佇列已啟動（Whisper 模型：{WHISPER_MODEL}，CPU + int8）", flush=True)
+
+
+async def worker():
+    while True:
+        ctx, path, name = await queue.get()
+        busy["now"] = True
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        try:
+            t0 = time.time()
+            transcript = await asyncio.to_thread(transcribe_file, path, ctx.space_id, stamp)
+            t_tr = time.time() - t0
+            print(f"   🎧 轉錄 {t_tr:.1f}s（{len(transcript)} 字）", flush=True)
+            if not transcript.strip():
+                await line.push(ctx.space_id, "😥 這段錄音沒有聽到說話內容，請再錄一次（靠近麥克風一點）。")
+                continue
+            record, _, t = await asyncio.to_thread(process_transcript, ctx.space_id, transcript, "audio", stamp)
+            await line.push(ctx.space_id, format_record(record))
+            print(f"✅ 語音處理完成：轉錄 {t_tr:.1f}s + 分析 {t['分析']:.1f}s + 存庫 {t['存庫']:.1f}s"
+                  f" = {t_tr + t['分析'] + t['存庫']:.1f}s", flush=True)
+        except Exception as e:
+            print(f"❌ 語音處理失敗：{type(e).__name__}: {e}", flush=True)
+            hint = "Gemini 目前太忙，請過幾分鐘再傳一次。" if is_busy_error(e) else "請換一段錄音再試，或改用「紀錄：…」貼文字。"
+            try:
+                await line.push(ctx.space_id, f"❌ 處理「{name}」失敗（{type(e).__name__}）。\n{hint}")
+            except Exception as e2:
+                print(f"   連錯誤訊息都推播失敗：{type(e2).__name__}: {e2}", flush=True)
+        finally:
+            busy["now"] = False
+            try:
+                path.unlink(missing_ok=True)          # 刪掉下載的暫存音檔
+            except Exception:
+                pass
+            queue.task_done()
+
+
+# ================================================================ LINE 事件
+async def on_audio(ctx: Ctx, path, duration_ms, name: str) -> str:
+    try:
+        seconds = (duration_ms or 0) / 1000 or await asyncio.to_thread(audio_seconds, path)
+    except Exception:
+        seconds = 0
+    ahead = queue.qsize() + (1 if busy["now"] else 0)
+    await queue.put((ctx, path, name))
+    minutes = max(1, math.ceil(seconds * WHISPER_RTF / 60 + 0.3))
+    msg = f"🎙️ 收到{name}（約 {seconds / 60:.1f} 分鐘），轉錄＋整理大約需要 {minutes} 分鐘。"
+    msg += f"\n前面還有 {ahead} 個檔案在排隊，請稍等。" if ahead else "\n馬上開始處理！"
+    return msg + "\n完成後我會把會議紀錄傳到這裡。"
+
+
+RECORD_RE = re.compile(r"^紀錄\s*[:：]?\s*", re.S)
+
+
+async def on_text(ctx: Ctx, text: str):
+    t = text.strip()
+    if t in ("說明", "/help", "help", "使用說明"):
+        return HELP
+    if t == "待辦":
+        return todos_text(ctx.space_id)
+    if t == "會議列表":
+        return meetings_text(ctx.space_id)
+    if t.startswith("紀錄"):
+        body = RECORD_RE.sub("", t, count=1).strip()
+        if len(body) < 10:
+            return "請在「紀錄：」後面貼上會議內容，例如：\n紀錄：今天決定下週三交報告，又台負責簡報。"
+        record, _, _ = await asyncio.to_thread(process_transcript, ctx.space_id, body, "text")
+        return format_record(record)
+    if ctx.is_group and not (t.startswith("問") or t.endswith(("?", "？"))):
+        return None                                   # 群組裡的一般聊天不回
+    question = re.sub(r"^問\s*[:：]?\s*", "", t)
+    return await asyncio.to_thread(ask, ctx.space_id, question)
+
+
+async def on_follow(ctx: Ctx):
+    return "嗨！謝謝你加我好友 👋\n\n" + HELP
+
+
+async def on_join(ctx: Ctx):
+    return "大家好！我是 AI 會議助手 👋\n\n" + HELP
+
+
+app = make_line_app(on_text, on_audio, "AI 會議助手 Bot", on_follow=on_follow, on_join=on_join,
+                    on_startup=start_worker)
+
+if __name__ == "__main__":
+    run_bot(app, "AI 會議助手 Bot")

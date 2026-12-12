@@ -4,7 +4,7 @@
 
 from google import genai
 
-from memory_store import get_vectorstore, get_gemini_api_key
+from memory_store import DEFAULT_SPACE, get_vectorstore, get_gemini_api_key
 
 
 PROMPT_TEMPLATE = """
@@ -54,12 +54,13 @@ def format_docs(docs) -> str:
     return "\n\n".join(formatted)
 
 
-def query(question: str) -> str:
+def query(question: str, space_id: str = DEFAULT_SPACE) -> str:
+    """space_id（NLP 期末新增，可省略）：只查這個空間的會議紀錄，預設 "web"（Streamlit 網頁版）。"""
     if not question.strip():
         return "請先輸入問題。"
 
     db = get_vectorstore()
-    docs = db.similarity_search(question, k=4)
+    docs = db.similarity_search(question, k=4, filter={"space_id": space_id})
 
     if not docs:
         return "這個問題在歷史會議中沒有記錄。"

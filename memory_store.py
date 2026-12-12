@@ -17,6 +17,11 @@ from langchain_google_genai import GoogleGenerativeAIEmbeddings
 CHROMA_DIR = "./chroma_db"
 COLLECTION_NAME = "meeting_memory"
 
+# NLP 期末新增：知識庫分空間（space）。Streamlit 網頁版預設 "web"；
+# LINE Bot 用群組 ID 或使用者 ID，讓不同群組／使用者的會議紀錄不會互相查到。
+DEFAULT_SPACE = "web"
+_legacy_checked = False
+
 
 def get_gemini_api_key() -> str:
     """本機讀 .env；部署到 Streamlit Cloud 時讀 st.secrets。"""
@@ -50,14 +55,39 @@ def get_embeddings():
 
 
 def get_vectorstore():
-    return Chroma(
+    db = Chroma(
         collection_name=COLLECTION_NAME,
         persist_directory=CHROMA_DIR,
         embedding_function=get_embeddings()
     )
+    tag_legacy_documents(db)
+    return db
 
 
-def meeting_to_documents(meeting: dict) -> List[Document]:
+def tag_legacy_documents(db, space_id: str = DEFAULT_SPACE) -> int:
+    """NLP 期末新增：舊版存進去的資料沒有 space_id，一律補上 "web"，網頁版才查得到。
+
+    每個程式只檢查一次；回傳這次補上的筆數。
+    """
+    global _legacy_checked
+    if _legacy_checked:
+        return 0
+    _legacy_checked = True
+    collection = db._collection
+    data = collection.get(include=["metadatas"])
+    ids, metas = [], []
+    for doc_id, meta in zip(data["ids"], data["metadatas"]):
+        meta = dict(meta or {})
+        if "space_id" not in meta:
+            meta["space_id"] = space_id
+            ids.append(doc_id)
+            metas.append(meta)
+    if ids:
+        collection.update(ids=ids, metadatas=metas)
+    return len(ids)
+
+
+def meeting_to_documents(meeting: dict, space_id: str = DEFAULT_SPACE) -> List[Document]:
     """支援 RAG.zip 原格式，也支援 Gemini MeetingRecord 轉出的格式。"""
     meeting_date = meeting.get("date") or meeting.get("meeting_date") or "unknown"
     title = meeting.get("title") or meeting.get("meeting_title") or "未命名會議"
@@ -81,6 +111,7 @@ def meeting_to_documents(meeting: dict) -> List[Document]:
             metadata={
                 "date": meeting_date,
                 "title": title,
+                "space_id": space_id,
                 "type": "summary"
             }
         ))
@@ -95,6 +126,7 @@ def meeting_to_documents(meeting: dict) -> List[Document]:
             metadata={
                 "date": meeting_date,
                 "title": title,
+                "space_id": space_id,
                 "type": "decision"
             }
         ))
@@ -125,6 +157,7 @@ def meeting_to_documents(meeting: dict) -> List[Document]:
             metadata={
                 "date": meeting_date,
                 "title": title,
+                "space_id": space_id,
                 "type": "task",
                 "owner": owner,
                 "deadline": deadline,
@@ -139,6 +172,7 @@ def meeting_to_documents(meeting: dict) -> List[Document]:
             metadata={
                 "date": meeting_date,
                 "title": title,
+                "space_id": space_id,
                 "type": "risk"
             }
         ))
@@ -150,6 +184,7 @@ def meeting_to_documents(meeting: dict) -> List[Document]:
             metadata={
                 "date": meeting_date,
                 "title": title,
+                "space_id": space_id,
                 "type": "next_step"
             }
         ))
@@ -167,6 +202,7 @@ def meeting_to_documents(meeting: dict) -> List[Document]:
             metadatas=[{
                 "date": meeting_date,
                 "title": title,
+                "space_id": space_id,
                 "type": "transcript"
             }]
         )
@@ -175,10 +211,13 @@ def meeting_to_documents(meeting: dict) -> List[Document]:
     return docs
 
 
-def add_meeting(json_path: str) -> int:
-    """對外接口：傳入 JSON 路徑，自動存入 Chroma 知識庫，回傳新增文件數。"""
+def add_meeting(json_path: str, space_id: str = DEFAULT_SPACE) -> int:
+    """對外接口：傳入 JSON 路徑，自動存入 Chroma 知識庫，回傳新增文件數。
+
+    space_id（NLP 期末新增，可省略）：存到哪個知識庫空間，預設 "web"。
+    """
     meeting = load_meeting_json(json_path)
-    docs = meeting_to_documents(meeting)
+    docs = meeting_to_documents(meeting, space_id=space_id)
 
     if not docs:
         return 0
