@@ -13,9 +13,11 @@ GREEN = "#06C755"
 TASKS_PER_BUBBLE = 5
 
 
-def pb(label: str, **data) -> dict:
-    """postback 按鈕的 action（dict 形式，給 Flex 用）。"""
-    return PostbackAction(label=label, data=urlencode(data)).to_dict()
+def pb(label: str, input_option: str | None = None, fill_in_text: str | None = None, **data) -> dict:
+    """postback 按鈕的 action（dict 形式，給 Flex 用）。
+    input_option：openVoice 直接打開錄音、openKeyboard 打開鍵盤（可預填 fill_in_text）。"""
+    return PostbackAction(label=label, data=urlencode(data), input_option=input_option,
+                          fill_in_text=fill_in_text).to_dict()
 
 
 def msg(label: str, text: str) -> dict:
@@ -69,11 +71,15 @@ def record_card(m: dict, numbered: list[tuple[int, dict]], has_prev: bool) -> Fl
     """會議紀錄卡：摘要、決議、待辦（每項有完成／修改按鈕）。待辦多就分成好幾張左右滑。"""
     title = m.get("meeting_title") or "會議紀錄"
     sub = f"📅 {m.get('meeting_date') or '日期未指定'}｜{'🎙️ 語音' if m.get('source') == 'audio' else '📝 文字'}"
+    who = "、".join(m.get("contributors") or ([m["recorded_by"]] if m.get("recorded_by") else []))
+    if who:
+        sub += f"｜✍️ {who}"
     body = [text(m.get("one_sentence_summary", ""), size="sm", color="#444444")]
     decisions = [d.get("decision", "") if isinstance(d, dict) else str(d) for d in m.get("decisions", [])]
     body += [{"type": "separator", "margin": "lg"}, section("📌 決議")]
     body += [text(f"・{d}", size="sm") for d in decisions] or [text("（沒有明確決議）", size="sm", color=GRAY)]
-    footer = [{"type": "button", "style": "link", "height": "sm", "action": msg("📄 逐字稿", "逐字稿")}]
+    footer = [{"type": "button", "style": "link", "height": "sm", "action": msg("📄 逐字稿", "逐字稿")},
+              {"type": "button", "style": "link", "height": "sm", "action": pb("📋 文字版", act="plain", mid=m.get("_id", ""))}]
     if has_prev:
         footer.append({"type": "button", "style": "link", "height": "sm", "action": msg("🔁 上次待辦", "待辦追蹤")})
 
@@ -99,3 +105,29 @@ def todo_card(items: list[tuple[int, dict, dict]], done_count: int) -> FlexMessa
         bubbles.append(bubble(header(f"📋 尚未完成的待辦（{len(items)}）" if i == 0 else "📋 待辦（續）", sub), chunk))
     alt = f"📋 尚未完成的待辦 {len(items)} 項：" + "；".join(f"#{no} {t.get('owner')}：{t.get('task')}" for no, t, _ in items)
     return flex(alt, bubbles)
+
+
+def help_card(is_group: bool) -> FlexMessage:
+    """G3：使用教學卡片。🎙️ 直接打開錄音、📝 打開鍵盤並預填「紀錄：」，其他按鈕直接執行。"""
+    def btn(action: dict, primary=False) -> dict:
+        b = {"type": "button", "height": "sm", "style": "primary" if primary else "secondary", "action": action}
+        if primary:
+            b["color"] = GREEN
+        return b
+
+    def row(*buttons) -> dict:
+        return {"type": "box", "layout": "horizontal", "spacing": "sm", "margin": "sm", "contents": list(buttons)}
+
+    steps = [text("① 開會時傳語音，或打「紀錄：…」", size="sm"),
+             text("② 我整理成會議紀錄卡，待辦直接按「完成」", size="sm"),
+             text("③ 之後隨時問我過去的會議", size="sm")]
+    body = steps + [{"type": "separator", "margin": "lg"},
+                    row(btn(pb("🎙️ 錄音", act="hint_voice", input_option="openVoice"), True),
+                        btn(pb("📝 打字紀錄", act="hint_record", input_option="openKeyboard", fill_in_text="紀錄："), True)),
+                    row(btn(msg("📋 待辦", "待辦")), btn(msg("❓ 問問題", "查詢過去會議"))),
+                    row(btn(msg("📝 最新會議", "最新會議")), btn(msg("🗂️ 會議列表", "會議列表")))]
+    if is_group:
+        body.append(text("👥 群組裡問問題請 @我，或用「？」結尾；只 @我 就會叫出這張選單。大家聊天時我不會插話。",
+                         size="xxs", color=GRAY, margin="lg"))
+    alt = "🤖 AI 會議助手：傳語音或「紀錄：…」整理會議；待辦、最新會議、問問題都可以直接問我"
+    return flex(alt, [bubble(header("🤖 AI 會議助手", "三步驟整理會議紀錄"), body)])

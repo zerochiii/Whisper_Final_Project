@@ -12,6 +12,7 @@
   - 快捷按鈕（Quick Reply）：每則 reply / push 的最後一則自動帶上 default_quick；
     handler 也可以回傳 (內容, 按鈕) 換成專屬按鈕。按鈕可以是 (文字, 送出的文字) 或 postback／日期選擇器動作
   - Flex 卡片、Postback 事件（按鈕在背景送資料，聊天室不會多出一則指令文字）
+  - 取得傳訊息的人的 LINE 暱稱（群組用群組成員 API），讓 Bot 能說「芷琳 完成了…」
 """
 
 import os
@@ -99,6 +100,7 @@ class Ctx:
     user_id: str | None
     space_id: str
     mentioned: bool = False     # 群組裡有沒有 @ 到 Bot
+    name: str | None = None     # 傳訊息的人的 LINE 暱稱（拿不到就是 None）
 
     @property
     def is_group(self) -> bool:
@@ -141,6 +143,7 @@ class LineClient:
     def __init__(self):
         self._api = None
         self._blob = None
+        self._names: dict[tuple, str | None] = {}            # (空間, 使用者) → 暱稱，查過就記住
         self.default_quick: list[tuple[str, str]] = []      # 每則訊息下面的快捷按鈕
 
     def api(self):
@@ -189,6 +192,25 @@ class LineClient:
         await self.api().push_message(PushMessageRequest(to=to, messages=msgs))
         print(f"   推播內容：{preview(msgs)[:80]}", flush=True)
         print(f"📨 推播 {len(msgs)} 則 → {to[:8]}…", flush=True)
+
+    async def display_name(self, ctx: "Ctx") -> str | None:
+        """傳訊息的人的 LINE 暱稱：群組用 get_group_member_profile，一對一用 get_profile。"""
+        if not ctx.user_id:
+            return None
+        key = (ctx.space_id, ctx.user_id)
+        if key not in self._names:
+            try:
+                if ctx.source_type == "group":
+                    r = await self.api().get_group_member_profile(ctx.space_id, ctx.user_id)
+                elif ctx.source_type == "room":
+                    r = await self.api().get_room_member_profile(ctx.space_id, ctx.user_id)
+                else:
+                    r = await self.api().get_profile(ctx.user_id)
+                self._names[key] = r.display_name
+            except Exception as e:
+                print(f"   （取得暱稱失敗，不影響功能：{type(e).__name__}）", flush=True)
+                self._names[key] = None
+        return self._names[key]
 
     async def loading(self, user_id: str, seconds: int = 20) -> None:
         """「輸入中…」動畫：LINE 只支援一對一聊天，群組不能用。"""
@@ -256,6 +278,8 @@ def make_line_app(on_text, on_audio, title: str = "LINE Bot", on_follow=None, on
         token = getattr(event, "reply_token", None)
         try:
             ctx = ctx_from(event)
+            if isinstance(event, (MessageEvent, PostbackEvent)):
+                ctx.name = await line.display_name(ctx)
             if isinstance(event, FollowEvent):
                 if on_follow:
                     await line.reply(token, await on_follow(ctx))

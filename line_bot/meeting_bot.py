@@ -39,7 +39,7 @@ from line_bot.line_common import ROOT, Ctx, line, make_line_app, run_bot
 os.chdir(ROOT)                      # memory_store 用相對路徑 ./chroma_db，一律從專案根目錄執行
 
 from analyze_meeting import MeetingRecord, analyze_with_gemini  # noqa: E402
-from memory_store import add_meeting, delete_meeting, get_vectorstore  # noqa: E402
+from memory_store import add_meeting, delete_meeting, get_vectorstore, meeting_to_documents  # noqa: E402
 from rag_query import query as rag_query                         # noqa: E402
 
 DATA_DIR = ROOT / "data"
@@ -141,30 +141,50 @@ def transcribe_file(path, space_id: str, stamp: str) -> str:
     return transcribe_audio(**kw, device="cpu")
 
 
+def is_daily_quota(e: Exception) -> bool:
+    """免費方案「每日」額度用完（要等到隔天才恢復），重試也沒用。"""
+    msg = str(e)
+    return "PerDay" in msg or "per day" in msg
+
+
 def is_busy_error(e: Exception) -> bool:
     msg = str(e)
+    if is_daily_quota(e):
+        return False
     return any(k in msg for k in ("503", "UNAVAILABLE", "high demand", "429", "RESOURCE_EXHAUSTED"))
 
 
+def retry_wait(e: Exception, attempt: int) -> float:
+    """要等幾秒：429 額度用完時照 Google 給的秒數（「retry in 15.6s」），最多 30 秒；其他 2、4 秒。"""
+    m = re.search(r"retry in ([\d.]+)s|retryDelay['\"]?:\s*['\"]?(\d+)s", str(e))
+    if m:
+        return min(float(m.group(1) or m.group(2)) + 1, 30)
+    return 2 * (attempt + 1)
+
+
 def with_retry(fn, *args, tries: int = 3, **kw):
-    """Gemini 忙碌（503／429）時等一下再試：2、4 秒。"""
+    """Gemini 忙碌（503）或額度暫時用完（429）時等一下再試。"""
     for i in range(tries):
         try:
             return fn(*args, **kw)
         except Exception as e:
             if i == tries - 1 or not is_busy_error(e):
                 raise
-            print(f"   Gemini 忙碌，{2 * (i + 1)} 秒後重試（{type(e).__name__}）", flush=True)
-            time.sleep(2 * (i + 1))
+            wait = retry_wait(e, i)
+            print(f"   Gemini 忙碌或額度暫時用完，{wait:.0f} 秒後重試（{type(e).__name__}）", flush=True)
+            time.sleep(wait)
 
 
 def new_tid() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def save_meeting(space_id: str, record: MeetingRecord, transcript: str, source: str, stamp: str):
+def save_meeting(space_id: str, record: MeetingRecord, transcript: str, source: str, stamp: str,
+                 by: str | None = None):
     data = {**record.model_dump(), "transcript": transcript, "source": source,
             "space_id": space_id, "created_at": datetime.now().isoformat(timespec="seconds")}
+    if by:
+        data["recorded_by"] = by               # G4：誰紀錄的（LINE 暱稱）
     for t in data.get("tasks", []):
         t["id"] = new_tid()                    # 卡片按鈕用固定 id 指定待辦，不受編號變動影響
     path = space_dir(space_id) / f"meeting_{stamp}.json"
@@ -203,13 +223,15 @@ def analysis_hint(space_id: str) -> str:
     - 成員名單＋拼音：語音辨識常把名字聽成發音相近的詞（子琪→仔細、芷琳→紙陵），讓 Gemini 用發音比對更正
     """
     ms = get_members(space_id)
+    status_rule = ("待辦的狀態只能依逐字稿明確講到的進度判斷（例如「已經做完了」才是已完成）；"
+                   "沒有提到進度就填「未開始」，不可以因為期限已經過了就判斷為已完成。")
     date_hint = (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
-                 f"沒說年份就用 {datetime.now():%Y} 年。）")
+                 f"沒說年份就用 {datetime.now():%Y} 年。{status_rule}）")
     if not ms:
         return date_hint
     roster = "、".join(f"{m}（{m[1:]} {pinyin(m[1:])}）" if len(m) == 3 else f"{m}（{pinyin(m)}）" for m in ms)
     return (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
-            f"沒說年份就用 {datetime.now():%Y} 年。\n"
+            f"沒說年份就用 {datetime.now():%Y} 年。{status_rule}\n"
             f"與會成員（括號內是平常叫的名字和拼音）：{roster}。\n"
             "逐字稿是語音辨識的結果，成員的名字常被寫成發音相近、但不像人名的字（例如「仔細」→子琪、「紙陵」→芷琳、"
             "「又臺灣」→又台）。整理負責人時請遵守：\n"
@@ -219,7 +241,8 @@ def analysis_hint(space_id: str) -> str:
             "4. 不是當人名用的詞不要改。）")
 
 
-def process_transcript(space_id: str, transcript: str, source: str, stamp: str | None = None):
+def process_transcript(space_id: str, transcript: str, source: str, stamp: str | None = None,
+                       by: str | None = None):
     """逐字稿 → Gemini 分析 → 存 JSON → 加入知識庫。回傳 (record, json_path, 各段秒數)。
 
     已經存過一模一樣的內容就不再分析、不重複存入，t["重複"] = True。
@@ -234,22 +257,193 @@ def process_transcript(space_id: str, transcript: str, source: str, stamp: str |
     hint = analysis_hint(space_id)
     record = with_retry(analyze_with_gemini, f"{hint}\n{transcript}")
     t["分析"] = time.time() - t0
-    path = save_meeting(space_id, record, transcript, source, stamp)
+    path = save_meeting(space_id, record, transcript, source, stamp, by)
     t0 = time.time()
-    with KB_LOCK:
-        n = with_retry(add_meeting, str(path), space_id=space_id)
+    n = kb_add(space_id, path, t)
     t["存庫"] = time.time() - t0
     print(f"   🧠 分析 {t['分析']:.1f}s、存庫 {t['存庫']:.1f}s（{n} 筆）→ {path.relative_to(ROOT)}", flush=True)
     return record, path, t
+
+
+MERGE_HOURS = float(os.environ.get("MERGE_HOURS", "2"))     # G2：距離上一場會議幾小時內的紀錄視為同一場
+
+
+def recent_meeting(space_id: str):
+    """最新一場會議如果在 MERGE_HOURS 小時內建立或更新過，就回傳它的路徑。"""
+    files = list_meeting_files(space_id)
+    if not files or MERGE_HOURS <= 0:
+        return None
+    m = load(files[0])
+    if m.get("meeting_date") not in (None, "", datetime.now().strftime("%Y-%m-%d")):
+        return None                            # 明確是別天的會議（例如「12/10 第三次會議」）就不併入
+    last = m.get("updated_at") or m.get("created_at")
+    try:
+        age = (datetime.now() - datetime.fromisoformat(last)).total_seconds() / 3600
+    except (TypeError, ValueError):
+        return None
+    return files[0] if age < MERGE_HOURS else None
+
+
+def same_task(a: dict, b: dict) -> bool:
+    from difflib import SequenceMatcher
+    ta, tb = transcript_key(a.get("task", "")), transcript_key(b.get("task", ""))
+    if not ta or not tb or a.get("owner") != b.get("owner"):
+        return False
+    return ta in tb or tb in ta or SequenceMatcher(None, ta, tb).ratio() >= 0.55
+
+
+def merge_meeting(space_id: str, path, new_text: str, by: str | None, source: str = "text"):
+    """G2：把新的紀錄併入同一場會議，重新整理；已打勾、手動新增的待辦保留，舊版存一份可以拆回來。"""
+    old = load(path)
+    if transcript_key(new_text) and transcript_key(new_text) in transcript_key(old.get("transcript", "")):
+        return MeetingRecord.model_validate(old), path, {"分析": 0.0, "存庫": 0.0, "重複": True}
+    (space_dir(space_id) / f".backup_{path.stem}.json").write_text(json.dumps(old, ensure_ascii=False, indent=2),
+                                                                     encoding="utf-8")
+    combined = (old.get("transcript", "").rstrip() + "\n" + new_text.strip()).strip()
+    t0 = time.time()
+    record = with_retry(analyze_with_gemini, f"{analysis_hint(space_id)}\n{combined}")
+    t = {"分析": time.time() - t0, "併入": True}
+    new = record.model_dump()
+    kept_old = list(old.get("tasks", []))
+    for nt in new.get("tasks", []):
+        match = next((ot for ot in kept_old if same_task(nt, ot)), None)
+        if match:
+            nt["id"], nt["status"] = match.get("id") or new_tid(), match.get("status", nt["status"])
+            kept_old.remove(match)
+        else:
+            nt["id"] = new_tid()
+    # 舊的待辦沒對到：已完成或手動新增的保留，其他以重新整理的結果為準
+    new["tasks"] += [ot for ot in kept_old if ot.get("status") == "已完成" or ot.get("evidence") == "手動新增"]
+    contributors = list(dict.fromkeys([*(old.get("contributors") or [old.get("recorded_by")]), by]))
+    old.update({**new, "meeting_date": old.get("meeting_date") or new.get("meeting_date"),
+                "transcript": combined, "updated_at": datetime.now().isoformat(timespec="seconds"),
+                "contributors": [c for c in contributors if c], "split_at": len(old.get("transcript", "").rstrip()),
+                "split_source": source})
+    old.setdefault("edit_log", []).append({"time": old["updated_at"], "user": by or "", "action": "併入新的紀錄"})
+    path.write_text(json.dumps(old, ensure_ascii=False, indent=2), encoding="utf-8")
+    t0 = time.time()
+    reindex(space_id, path)
+    t["存庫"] = time.time() - t0
+    print(f"   ➕ 併入 {path.name}：分析 {t['分析']:.1f}s、存庫 {t['存庫']:.1f}s", flush=True)
+    return record, path, t
+
+
+def record_or_merge(space_id: str, transcript: str, source: str, stamp: str | None, by: str | None):
+    """新的紀錄：完全重複 → 不存；2 小時內有會議 → 併入；否則建立新會議。"""
+    dup = find_duplicate(space_id, transcript)
+    recent = recent_meeting(space_id)
+    if recent and not dup:
+        return merge_meeting(space_id, recent, transcript, by, source)
+    return process_transcript(space_id, transcript, source, stamp, by)
+
+
+def split_meeting(space_id: str, mid: str, by: str | None):
+    """G2：把最後併入的那段拆成新的一場會議（舊會議還原成併入前）。"""
+    path = DATA_DIR / space_id / f"{mid}.json"
+    backup = DATA_DIR / space_id / f".backup_{mid}.json"
+    if not path.exists() or not backup.exists():
+        return None
+    m = load(path)
+    part = m.get("transcript", "")[m.get("split_at", 0):].strip()
+    path.write_text(backup.read_text(encoding="utf-8"), encoding="utf-8")
+    backup.unlink()
+    reindex(space_id, path)
+    return process_transcript(space_id, part, m.get("split_source", "text"), None, by)
+
+
+# 待辦可以被使用者修改（改負責人、期限、狀態），但摘要、逐字稿記的是當初會議講的內容 → 衝突時以待辦為準
+TASK_FIRST = ("（回答規則：資料中「負責人：… 任務內容：… 期限：… 狀態：…」格式的待辦事項是使用者更正過的最新資料；"
+              "如果和摘要、逐字稿、決議裡的負責人或期限不一樣，一律以待辦事項為準，不用提到舊的說法。）\n")
+
+
+def mark_kb_pending(path, pending: bool) -> None:
+    m = load(path)
+    if pending:
+        m["kb_pending"] = True
+    else:
+        m.pop("kb_pending", None)
+    path.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def kb_add(space_id: str, path, t: dict) -> int:
+    """存進知識庫；embedding 每日額度用完時先記成「待補」，會議紀錄照常可以用。"""
+    try:
+        with KB_LOCK:
+            n = with_retry(add_meeting, str(path), space_id=space_id)
+        if any(load(f).get("kb_pending") for f in DATA_DIR.glob("*/meeting_*.json")):
+            threading.Thread(target=sync_pending_kb, daemon=True).start()   # 存得進去 = 額度恢復了，順便補上
+        return n
+    except Exception as e:
+        if not (is_daily_quota(e) or is_busy_error(e)):
+            raise
+        mark_kb_pending(path, True)
+        t["知識庫待補"] = True
+        print(f"   ⏸ 知識庫暫時存不進去（Gemini 額度），先記成待補 → {path.name}", flush=True)
+        return 0
+
+
+def sync_pending_kb() -> int:
+    """把「待補」的會議補進知識庫（額度恢復後呼叫）；回傳補了幾場。"""
+    done = 0
+    for f in DATA_DIR.glob("*/meeting_*.json"):
+        if not load(f).get("kb_pending"):
+            continue
+        try:
+            remove_from_kb_safe(f.parent.name, f)
+            with KB_LOCK:
+                with_retry(add_meeting, str(f), space_id=f.parent.name)
+            mark_kb_pending(f, False)
+            done += 1
+        except Exception as e:
+            print(f"   ⏸ 補知識庫失敗，下次再試（{type(e).__name__}）", flush=True)
+            break
+    if done:
+        print(f"   ✅ 已補上 {done} 場會議的知識庫", flush=True)
+    return done
+
+
+def remove_from_kb_safe(space_id: str, path) -> None:
+    with KB_LOCK:
+        try:
+            remove_from_kb(space_id, path)
+        except Exception:
+            pass
+
+
+def ask_without_kb(space_id: str, question: str) -> str:
+    """知識庫（embedding）暫時不能用時：直接把這裡最近幾場會議的內容交給 Gemini 回答。"""
+    from google import genai
+    from analyze_meeting import get_gemini_api_key
+    blocks = []
+    for f in list_meeting_files(space_id)[:8]:
+        m = load(f)
+        tasks = "\n".join(f"- 負責人：{t.get('owner')}，任務：{t.get('task')}，期限：{t.get('deadline') or '未指定'}，"
+                           f"狀態：{t.get('status')}" for t in m.get("tasks", []))
+        blocks.append(f"【{m.get('meeting_date') or '日期未指定'}｜{m.get('meeting_title', '')}】\n"
+                      f"摘要：{m.get('one_sentence_summary', '')}\n重點：{'；'.join(m.get('summary_points', []))}\n"
+                      f"決議：{'；'.join(d.get('decision', '') for d in m.get('decisions', []))}\n待辦：\n{tasks}\n"
+                      f"下一步：{'；'.join(m.get('next_steps', []))}")
+    prompt = (TASK_FIRST + "你是專題會議助手，只能根據下面的會議紀錄回答，不可以編造；找不到就說「這個問題在歷史會議中沒有記錄」。"
+              "請用繁體中文簡短回答，附上會議日期或標題，不要用 Markdown。\n\n" + "\n\n".join(blocks) + f"\n\n問題：{question}")
+    client = genai.Client(api_key=get_gemini_api_key())
+    r = with_retry(client.models.generate_content, model="gemini-3.5-flash-lite", contents=prompt)
+    return r.text or ""
 
 
 def ask(space_id: str, question: str) -> str:
     if not list_meeting_files(space_id):
         return "這裡還沒有會議紀錄喔！傳語音訊息、音檔，或「紀錄：…」給我，就會開始建立。"
     t0 = time.time()
-    with KB_LOCK:
-        answer = with_retry(rag_query, question, space_id=space_id, k=RAG_K)
-    print(f"   🔍 RAG 查詢 {time.time() - t0:.1f}s", flush=True)
+    try:
+        with KB_LOCK:
+            answer = with_retry(rag_query, TASK_FIRST + question, space_id=space_id, k=RAG_K)
+        how = "RAG 查詢"
+    except Exception as e:
+        if not (is_daily_quota(e) or is_busy_error(e)):
+            raise
+        answer = ask_without_kb(space_id, question)            # 備援：不用 embedding
+        how = "知識庫額度用完，改讀會議紀錄回答"
+    print(f"   🔍 {how} {time.time() - t0:.1f}s", flush=True)
     return plain(clean_refs(answer))
 
 
@@ -261,6 +455,7 @@ def clean_refs(text: str) -> str:
     text = re.sub(r"[（(]\s*(依據\s*[:：])?\s*[、，,]?\s*[）)]", "", text)                        # 剩下的（依據：）
     text = re.sub(r"[（(][^（）()]*\b(next_step|transcript|decision|summary|task|risk)\b[^（）()]*[）)]", "", text)  # 內部欄位名
     text = re.sub(r"[ \t]+([，。、：；）])", r"\1", text)                                       # 「 ，」
+    text = re.sub(r"[，、]\s*([）)])", r"\1", text)                                             # 「，）」
     return re.sub(r"[ \t]{2,}", " ", text)
 
 
@@ -295,9 +490,26 @@ def record_reply(space_id: str, path, note: str = ""):
     """U1：會議紀錄卡＋情境按鈕。note 是要放在卡片前面的一則文字（例如重複提示）。"""
     from line_bot.cards import record_card
     m = load(path)
+    m["_id"] = path.stem
     numbered = [(no, t) for no, f, _i, t, _m in all_tasks(space_id) if f == path]
     card = record_card(m, numbered, has_prev=len(list_meeting_files(space_id)) >= 2)
     return ([note, card] if note else [card]), AFTER_RECORD
+
+
+def result_reply(space_id: str, path, t: dict, by: str | None = None):
+    """紀錄／語音處理完的回覆：會議紀錄卡；重複或併入時加一句說明，併入時多一顆「拆成新會議」。"""
+    if t.get("重複"):
+        return record_reply(space_id, path, DUP_NOTE.strip())
+    if t.get("併入"):
+        m = load(path)
+        when = (m.get("created_at") or "")[11:16]
+        msgs, quick = record_reply(space_id, path,
+                                   f"➕ 已併入同一場會議「{m.get('meeting_title', '')}」（{when} 開始）"
+                                   + (f"，由 {by} 補充" if by else "") + "。不是同一場的話按「↩️ 拆成新會議」")
+        return msgs, [PostbackAction(label="↩️ 拆成新會議", data=urlencode({"act": "split", "mid": path.stem}))] + quick
+    if t.get("知識庫待補"):
+        return record_reply(space_id, path, "（Gemini 今天的知識庫額度用完了：紀錄和待辦照常可以用，問答會先直接讀會議紀錄回答，額度恢復後自動補上）")
+    return record_reply(space_id, path)
 
 
 def latest_reply(space_id: str):
@@ -494,16 +706,47 @@ def remove_from_kb(space_id: str, path) -> int:
 
 
 def reindex(space_id: str, path) -> None:
-    """JSON 改過之後：刪掉知識庫裡這場會議的舊資料，再重新存入，RAG 才會查到新內容。"""
+    """同 _reindex；embedding 額度用完時先記成待補，修改本身照常成功。"""
+    try:
+        _reindex(space_id, path)
+    except Exception as e:
+        if not (is_daily_quota(e) or is_busy_error(e)):
+            raise
+        mark_kb_pending(path, True)
+        print(f"   ⏸ 知識庫暫時更新不了（Gemini 額度），先記成待補 → {path.name}", flush=True)
+
+
+def _reindex(space_id: str, path) -> None:
+    """JSON 改過之後讓知識庫跟上：只刪掉內容變了的、只新增新的內容，沒變的不動。
+    （每筆新內容都要 embedding；免費額度每分鐘 100 筆，改一個待辦只花 1 筆而不是整場 8–9 筆）"""
     with KB_LOCK:
-        n = remove_from_kb(space_id, path)
-        added = with_retry(add_meeting, str(path), space_id=space_id)
-    print(f"   ♻️ 重建知識庫：刪 {n} 筆、加 {added} 筆 → {path.name}", flush=True)
+        db = get_vectorstore()
+        col = db._collection
+        where = {"$and": [{"space_id": space_id}, {"source": path.name}]}
+        old = col.get(where=where, include=["documents"])
+        if not old["ids"]:                     # 較早存入、沒有 source 欄位的資料 → 整場重建
+            n = remove_from_kb(space_id, path)
+            added = with_retry(add_meeting, str(path), space_id=space_id)
+            print(f"   ♻️ 重建知識庫（整場）：刪 {n} 筆、加 {added} 筆 → {path.name}", flush=True)
+            return
+        new_docs = meeting_to_documents(load(path), space_id=space_id)
+        for d in new_docs:
+            d.metadata["source"] = path.name
+        old_by_text = dict(zip(old["documents"], old["ids"]))
+        new_texts = {d.page_content for d in new_docs}
+        stale = [i for txt, i in old_by_text.items() if txt not in new_texts]
+        fresh = [d for d in new_docs if d.page_content not in old_by_text]
+        if stale:
+            col.delete(ids=stale)
+        if fresh:
+            with_retry(db.add_documents, fresh, ids=[f"meeting-{uuid.uuid4().hex}" for _ in fresh])
+    print(f"   ♻️ 更新知識庫：刪 {len(stale)} 筆、加 {len(fresh)} 筆（沒變的 {len(new_docs) - len(fresh)} 筆不動）→ {path.name}",
+          flush=True)
 
 
 def save_edit(space_id: str, path, m: dict, who: str | None, action: str) -> None:
     m.setdefault("edit_log", []).append(
-        {"time": datetime.now().isoformat(timespec="seconds"), "user": (who or "")[:8], "action": action})
+        {"time": datetime.now().isoformat(timespec="seconds"), "user": who or "", "action": action})
     path.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
     reindex(space_id, path)
 
@@ -617,17 +860,17 @@ def handle_edit(ctx: Ctx, t: str):
         cmd, no, value = m.group(1), int(m.group(2)), m.group(3).strip()
         if cmd in ("改狀態", "改負責人", "改期限", "改內容") and not value:
             return f"請在編號後面加上新的內容，例如「{cmd} {no} …」"
-        out = edit_task(ctx.space_id, ctx.user_id, cmd, no, value)
+        out = edit_task(ctx.space_id, who(ctx), cmd, no, value)
         btns = todo_buttons(ctx.space_id)
         if cmd == "完成" and out.startswith("✏️") and btns:          # 打勾後接著顯示剩下的
             return out + f"\n\n還有 {len(btns) - 2} 項未完成，可以繼續點 👇", btns
         return out
     if t.startswith("新增待辦"):
-        return add_task(ctx.space_id, ctx.user_id, t[4:].strip())
+        return add_task(ctx.space_id, who(ctx), t[4:].strip())
     for field in ("改標題", "改日期"):
         if t.startswith(field):
             value = t[len(field):].strip(" ：:")
-            return edit_latest(ctx.space_id, ctx.user_id, field, value) if value else f"格式：{field} 新的內容"
+            return edit_latest(ctx.space_id, who(ctx), field, value) if value else f"格式：{field} 新的內容"
     if t in ("刪除上一筆", "刪除最新會議"):
         return ask_delete_latest(ctx.space_id)
     if t == "確定刪除":
@@ -646,6 +889,7 @@ busy = {"now": False}
 async def start_worker():
     global queue
     queue = asyncio.Queue()
+    asyncio.create_task(asyncio.to_thread(sync_pending_kb))
     asyncio.create_task(worker())
     print(f"🎙️ 轉錄佇列已啟動（Whisper 模型：{WHISPER_MODEL}，{WHISPER_DEVICE} + int8，失敗改 CPU）", flush=True)
 
@@ -666,8 +910,9 @@ async def worker():
             if not transcript.strip():
                 await line.push(ctx.space_id, "😥 這段錄音沒有聽到說話內容，請再錄一次（靠近麥克風一點）。")
                 continue
-            record, meeting_path, t = await asyncio.to_thread(process_transcript, ctx.space_id, transcript, "audio", stamp)
-            await line.push(ctx.space_id, record_reply(ctx.space_id, meeting_path, DUP_NOTE.strip() if t.get("重複") else ""))
+            record, meeting_path, t = await asyncio.to_thread(record_or_merge, ctx.space_id, transcript, "audio",
+                                                              stamp, ctx.name)
+            await line.push(ctx.space_id, result_reply(ctx.space_id, meeting_path, t, ctx.name))
             print(f"✅ 語音處理完成：轉錄 {t_tr:.1f}s + 分析 {t['分析']:.1f}s + 存庫 {t['存庫']:.1f}s"
                   f" = {t_tr + t['分析'] + t['存庫']:.1f}s", flush=True)
         except Exception as e:
@@ -712,8 +957,46 @@ DUP_NOTE = "♊ 這段內容之前已經存過了，沒有重複存入。以下�
 RECORD_RE = re.compile(r"^紀錄\s*[:：]?\s*", re.S)
 
 
+INTENTS = [   # G1：常見口語說法 → 指令（整句比對，避免聊天時誤觸）
+    ("待辦追蹤", r"(上次|之前)的?(待辦|代辦|工作).*(完成|做完|進度)|(待辦|代辦)(追蹤|進度)"),
+    ("待辦", r"(請|幫我)?(看|查|列出|顯示)?(一下)?(目前|現在|最新|我們|大家|所有)?的?(待辦|代辦|待做|todo|工作清單)"
+             r"(事項|清單|列表|有哪些|有什麼|是什麼)?"),
+    ("最新會議", r"(請|幫我)?(看|查|顯示)?(一下)?(最新|最近|上次|剛剛|今天)的?(一次)?(會議|開會)(的)?(紀錄|記錄|內容|摘要|重點)?"
+                 r"|(會議)(紀錄|記錄|摘要|重點)"),
+    ("會議列表", r"(所有|全部|之前|過去)?的?會議(列表|清單)|開過(哪些|幾次)會"),
+    ("逐字稿", r"(看|顯示)?(一下)?(逐字稿|原文)"),
+    ("說明", r"怎麼用|如何使用|使用說明|教學|功能|你會什麼|你能做什麼|你可以做什麼|選單|menu"),
+]
+
+
+def canonical(t: str) -> str:
+    """把口語說法換成指令，例如「目前的代辦」→「待辦」；對不到就原樣回傳。"""
+    s = re.sub(r"[\s，。、！!？?～~…：:]+", "", t).lower()
+    for _ in range(2):                                          # 「給我看一下嗎」這種疊在一起的句尾
+        s = re.sub(r"(給我看|給我|看看|一下)?(了)?(呢|嗎|吧|啊|喔|哦|啦)?$", "", s)
+    if not s or len(s) > 16:
+        return t
+    for cmd, pat in INTENTS:
+        if re.fullmatch(f"(?:{pat})", s):
+            return cmd
+    return t
+
+
+def help_reply(ctx: Ctx, greeting: str = ""):
+    from line_bot.cards import help_card
+    card = help_card(ctx.is_group)
+    return ([greeting, card] if greeting else [card]), MAIN_BUTTONS
+
+
+def who(ctx: Ctx) -> str:
+    return ctx.name or (ctx.user_id or "")[:8]
+
+
 async def on_text(ctx: Ctx, text: str):
     t = text.strip()
+    if ctx.mentioned and not t:                                # G3：群組裡只 @Bot → 叫出選單
+        return help_reply(ctx)
+    t = canonical(t)
     waiting = take_pending(ctx)
     if waiting and t not in ("取消", "說明", "主選單"):          # U2：上一步按了「改內容／其他人」，這則就是新的值
         return await asyncio.to_thread(apply_pending, ctx, waiting, t)
@@ -726,9 +1009,9 @@ async def on_text(ctx: Ctx, text: str):
     if t == "逐字稿":
         return transcript_text(ctx.space_id)
     if t in ("說明", "/help", "help", "使用說明"):
-        return "我是 AI 會議助手 🤖\n\n" + HELP + (GROUP_TIP if ctx.is_group else "")
+        return help_reply(ctx)
     if t in GREETINGS:
-        return "嗨 👋 我是 AI 會議助手！\n\n" + HELP
+        return help_reply(ctx, f"嗨{(' ' + ctx.name) if ctx.name else ''} 👋 我是 AI 會議助手！")
     if t in ("待辦", "代辦"):
         return await asyncio.to_thread(todos_card_reply, ctx.space_id)
     if t == "會議列表":
@@ -763,8 +1046,8 @@ async def on_text(ctx: Ctx, text: str):
         body = RECORD_RE.sub("", t, count=1).strip()
         if len(body) < 10:
             return "請在「紀錄：」後面貼上會議內容，例如：\n紀錄：今天決定下週三交報告，又台負責簡報。"
-        record, path, t2 = await asyncio.to_thread(process_transcript, ctx.space_id, body, "text")
-        return record_reply(ctx.space_id, path, DUP_NOTE.strip() if t2.get("重複") else "")
+        record, path, t2 = await asyncio.to_thread(record_or_merge, ctx.space_id, body, "text", None, ctx.name)
+        return result_reply(ctx.space_id, path, t2, ctx.name)
     if ctx.is_group and not (ctx.mentioned or t.startswith("問") or t.endswith(("?", "？"))):
         return None                                   # 群組裡的一般聊天不回
     question = re.sub(r"^問\s*[:：]?\s*", "", t)
@@ -785,10 +1068,12 @@ def apply_pending(ctx: Ctx, p: dict, value: str):
     if not item:
         return "這項待辦已經不存在了。"
     cmd = {"content": "改內容", "owner": "改負責人"}[p["act"]]
-    return edited_reply(ctx, item[0], edit_task(ctx.space_id, ctx.user_id, cmd, item[0], value), p["tid"])
+    return edited_reply(ctx, item[0], edit_task(ctx.space_id, who(ctx), cmd, item[0], value), p["tid"])
 
 
 def edited_reply(ctx: Ctx, no: int, out: str, tid: str):
+    if ctx.is_group and ctx.name:                              # G4：群組裡讓大家知道是誰改的
+        out = out.replace("✏️ 已更新", f"✏️ {ctx.name} 更新了", 1)
     return out, [PostbackAction(label="✏️ 再改這項", data=urlencode({"act": "edit", "tid": tid})),
                  ("📋 待辦", "待辦"), ("☰ 更多", "更多")]
 
@@ -809,6 +1094,22 @@ def edit_menu(item):
 
 def handle_postback(ctx: Ctx, data: dict, params: dict):
     act, tid = data.get("act"), data.get("tid", "")
+    if act == "plain":                                         # G6：文字版，方便複製貼上
+        f = DATA_DIR / ctx.space_id / f"{data.get('mid', '')}.json"
+        if not f.exists():
+            return "找不到這場會議（可能被刪除了）。"
+        return format_record(MeetingRecord.model_validate(load(f))), AFTER_RECORD
+    if act == "split":                                         # G2：拆成新會議
+        res = split_meeting(ctx.space_id, data.get("mid", ""), who(ctx))
+        if not res:
+            return "這場會議已經拆開過了，或找不到原本的資料。", AFTER_RECORD
+        _rec, path, t = res
+        msgs, quick = record_reply(ctx.space_id, path, "↩️ 已拆成新的一場會議，原本那場已還原。")
+        return msgs, quick
+    if act == "hint_voice":                                    # G3：教學卡的按鈕（手機會直接打開錄音／鍵盤）
+        return "🎙️ 按住輸入框旁的麥克風說話，放開就會傳給我。\n建議 15 秒以上，講清楚「誰負責什麼、期限、決議」。"
+    if act == "hint_record":
+        return "📝 在輸入框「紀錄：」後面打上會議內容再送出，例如：\n紀錄：今天決定 12/14 交報告，又台負責 PPT。"
     item = find_task_id(ctx.space_id, tid)
     if not item:
         return "這項待辦已經不存在了（可能被刪除了），請重新按「📋 待辦」。", AFTER_TODO
@@ -817,9 +1118,10 @@ def handle_postback(ctx: Ctx, data: dict, params: dict):
     if act == "done":
         if t.get("status") == "已完成":
             return f"這項已經完成了 👍\n{task_line(no, t)}", AFTER_TODO
-        out = edit_task(ctx.space_id, ctx.user_id, "完成", no)
+        out = edit_task(ctx.space_id, who(ctx), "完成", no)
         left = sum(1 for *_x, tt, _m2 in all_tasks(ctx.space_id) if tt.get("status") != "已完成")
-        return out.replace("✏️ 已更新", "✅ 已完成") + (f"\n\n還有 {left} 項未完成" if left else "\n\n🎉 全部完成了！"), AFTER_TODO
+        head = f"✅ {ctx.name} 完成了" if (ctx.is_group and ctx.name) else "✅ 已完成"
+        return out.replace("✏️ 已更新", head) + (f"\n\n還有 {left} 項未完成" if left else "\n\n🎉 全部完成了！"), AFTER_TODO
     if act == "edit":
         return edit_menu(item)
     if act == "owner_menu":
@@ -828,7 +1130,7 @@ def handle_postback(ctx: Ctx, data: dict, params: dict):
             [PostbackAction(label=f"👤 {m}"[:20], data=urlencode({"act": "owner", "tid": tid, "v": m})) for m in members][:10]
             + [PostbackAction(label="✍️ 其他人（打字）", data=urlencode({"act": "owner_input", "tid": tid})), cancel])
     if act == "owner":
-        return edited_reply(ctx, no, edit_task(ctx.space_id, ctx.user_id, "改負責人", no, data.get("v", "")), tid)
+        return edited_reply(ctx, no, edit_task(ctx.space_id, who(ctx), "改負責人", no, data.get("v", "")), tid)
     if act in ("owner_input", "content"):
         PENDING[(ctx.space_id, ctx.user_id)] = {"act": "owner" if act == "owner_input" else "content",
                                                 "tid": tid, "ts": time.time()}
@@ -838,17 +1140,17 @@ def handle_postback(ctx: Ctx, data: dict, params: dict):
         date = (params or {}).get("date")
         if not date:
             return "沒有收到日期，請再選一次。", AFTER_TODO
-        return edited_reply(ctx, no, edit_task(ctx.space_id, ctx.user_id, "改期限", no, date), tid)
+        return edited_reply(ctx, no, edit_task(ctx.space_id, who(ctx), "改期限", no, date), tid)
     if act == "status_menu":
         return f"要改成什麼狀態？\n{task_line(no, t)}", (
             [PostbackAction(label=st, data=urlencode({"act": "status", "tid": tid, "v": st})) for st in STATUSES] + [cancel])
     if act == "status":
-        return edited_reply(ctx, no, edit_task(ctx.space_id, ctx.user_id, "改狀態", no, data.get("v", "")), tid)
+        return edited_reply(ctx, no, edit_task(ctx.space_id, who(ctx), "改狀態", no, data.get("v", "")), tid)
     if act == "del_ask":
         return f"確定要刪除這項待辦嗎？\n{task_line(no, t)}", [
             PostbackAction(label="🗑️ 確定刪除", data=urlencode({"act": "del", "tid": tid})), cancel]
     if act == "del":
-        return edit_task(ctx.space_id, ctx.user_id, "刪除待辦", no).split("\n")[0], AFTER_TODO
+        return edit_task(ctx.space_id, who(ctx), "刪除待辦", no).split("\n")[0], AFTER_TODO
     return "看不懂這個按鈕，請重新按「📋 待辦」。", AFTER_TODO
 
 
@@ -857,11 +1159,11 @@ async def on_postback(ctx: Ctx, data: dict, params: dict):
 
 
 async def on_follow(ctx: Ctx):
-    return "嗨！謝謝你加我好友 👋 我是 AI 會議助手。\n\n" + HELP
+    return help_reply(ctx, "嗨！謝謝你加我好友 👋 我是 AI 會議助手，下面是使用方式：")
 
 
 async def on_join(ctx: Ctx):
-    return "大家好！我是 AI 會議助手 👋\n\n" + HELP + GROUP_TIP
+    return help_reply(ctx, "大家好！我是 AI 會議助手 👋 開會時傳語音給我，我會整理成會議紀錄和待辦。")
 
 
 app = make_line_app(on_text, on_audio, "AI 會議助手 Bot", on_follow=on_follow, on_join=on_join, on_postback=on_postback,

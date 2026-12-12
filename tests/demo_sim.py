@@ -113,7 +113,15 @@ async def fake_download(message_id, suffix):
     return dst
 
 
+NAMES = {}
+
+
+async def fake_display_name(ctx):
+    return NAMES.get(ctx.user_id)
+
+
 lc.line.reply, lc.line.push = fake_reply, fake_push
+lc.line.display_name = fake_display_name
 lc.line.loading, lc.line.download = fake_loading, fake_download
 
 
@@ -209,6 +217,7 @@ async def main():
     subprocess.run(["say", "-v", "Meijia", "[[slnc 3000]]", "-o", str(AUDIO_DIR / "silent.aiff")], check=True)
     subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", str(AUDIO_DIR / "silent.aiff"), str(silent)], check=True)
     log(f"Demo 錄音 {demo_s:.1f} 秒；群組錄音 {group_s:.1f} 秒")
+    NAMES.update({USER: "芷琳", FRIEND: "子琪"})
 
     await bot.start_worker()
     transport = httpx.ASGITransport(app=bot.app)
@@ -260,6 +269,25 @@ async def main():
         await send(c, text_event("好喔", "group"), "群組一般聊天（不該回）")
         await send(c, text_event("問 又台負責什麼", "group"), "群組問一對一的內容（應該查不到）")
         await send(c, text_event("誰負責借場地？"), "一對一問群組的內容（應該查不到）")
+
+        log("\n## 三之二、群組體驗（G1–G4、G6）")
+        await send(c, text_event("@NLP小幫手", "group", mention_self_len=7), "群組只 @Bot（應該叫出選單卡）")
+        await send(c, postback_event({"act": "hint_record"}, kind="group"), "教學卡按「📝 打字紀錄」")
+        await send(c, text_event("目前的代辦", "group"), "群組打「目前的代辦」（口語）")
+        await send(c, text_event("紀錄：今天決定芷琳負責把 LINE Bot 實作完成，又台負責處理 Word 檔。", "group"),
+                   "芷琳：紀錄（今天第二則，應該併入群組語音那場）")
+        await send(c, text_event("紀錄：子琪負責測試 LINE Bot 並回報問題，芷琳負責 Debug。", "group", FRIEND),
+                   "子琪：再補充一則紀錄（應該繼續併入）")
+        mid = bot.list_meeting_files(GROUP)[0].stem
+        await send(c, postback_event({"act": "plain", "mid": mid}, kind="group"), "按卡片「📋 文字版」")
+        await send(c, postback_event({"act": "split", "mid": mid}, kind="group", uid=FRIEND), "子琪按「↩️ 拆成新會議」")
+        await send(c, postback_event({"act": "done", "tid": tid_of(GROUP, "測試")}, kind="group", uid=FRIEND),
+                   "子琪在卡片上按「✅ 完成」")
+        tidg = tid_of(GROUP, "Debug")
+        await send(c, postback_event({"act": "owner", "tid": tidg, "v": "陳又台"}, kind="group", uid=FRIEND),
+                   "子琪把 Debug 改給又台")
+        await send(c, text_event("會議紀錄給我看", "group"), "群組打「會議紀錄給我看」（口語）")
+        await send(c, text_event("我還沒做待辦的部分啦", "group"), "群組聊天提到待辦（不該回）")
 
         log("\n## 四、錯誤與邊界情況")
         await send(c, file_event(demo_m4a, "報告.pdf"), "傳 PDF")
