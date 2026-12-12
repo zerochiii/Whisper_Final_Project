@@ -262,6 +262,19 @@ def task_line(no: int, t: dict) -> str:
             f"（期限：{t.get('deadline') or '未指定'}，{t.get('status', '待確認')}）")
 
 
+def todo_buttons(space_id: str) -> list[tuple[str, str]]:
+    """B1：每項未完成待辦一顆「✅ 完成」按鈕（Quick Reply 最多 13 顆，留 2 顆給修改／回主選單）。"""
+    items = [(f"✅ #{no} {t.get('owner', '')}：{t.get('task', '')}", f"完成 {no}")
+             for no, _, _, t, _m in all_tasks(space_id) if t.get("status") != "已完成"][:11]
+    return items + [("✏️ 修改", "修改"), ("⬅️ 回主選單", "說明")] if items else []
+
+
+def todos_reply(space_id: str):
+    """待辦列表＋打勾按鈕；全部完成就用主按鈕。"""
+    text, btns = todos_text(space_id), todo_buttons(space_id)
+    return (text + "\n\n👇 點按鈕直接標成已完成", btns) if btns else text
+
+
 def todos_text(space_id: str) -> str:
     tasks = all_tasks(space_id)
     if not tasks:
@@ -488,7 +501,11 @@ def handle_edit(ctx: Ctx, t: str):
         cmd, no, value = m.group(1), int(m.group(2)), m.group(3).strip()
         if cmd in ("改狀態", "改負責人", "改期限", "改內容") and not value:
             return f"請在編號後面加上新的內容，例如「{cmd} {no} …」"
-        return edit_task(ctx.space_id, ctx.user_id, cmd, no, value)
+        out = edit_task(ctx.space_id, ctx.user_id, cmd, no, value)
+        btns = todo_buttons(ctx.space_id)
+        if cmd == "完成" and out.startswith("✏️") and btns:          # 打勾後接著顯示剩下的
+            return out + f"\n\n還有 {len(btns) - 2} 項未完成，可以繼續點 👇", btns
+        return out
     if t.startswith("新增待辦"):
         return add_task(ctx.space_id, ctx.user_id, t[4:].strip())
     for field in ("改標題", "改日期"):
@@ -573,7 +590,7 @@ async def on_text(ctx: Ctx, text: str):
     if t in ("說明", "/help", "help", "使用說明"):
         return HELP
     if t in ("待辦", "代辦"):
-        return todos_text(ctx.space_id)
+        return todos_reply(ctx.space_id)
     if t == "會議列表":
         return meetings_text(ctx.space_id)
     if t in ("最新會議", "上次會議", "最近一次會議"):

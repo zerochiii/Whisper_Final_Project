@@ -1,0 +1,7 @@
+# NLP 期末新增：LINE Bot 版需要的套件（含原本 Streamlit 版的 requirements.txt）
+#   pip install -r line_bot/requirements_line.txt
+-r ../requirements.txt
+fastapi
+uvicorn[standard]
+line-bot-sdk>=3.28
+httpx
