@@ -58,7 +58,10 @@ def bubble(head: dict, body: list, footer: list | None = None) -> dict:
     b = {"type": "bubble", "size": "mega", "header": head,
          "body": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": body}}
     if footer:
-        b["footer"] = {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": footer}
+        # 底部按鈕兩個一排：電腦版 LINE 視窗窄，三個擠一排會被截成「📄 逐…」（實機發現）
+        rows = [{"type": "box", "layout": "horizontal", "spacing": "sm", "contents": footer[i:i + 2]}
+                for i in range(0, len(footer), 2)]
+        b["footer"] = {"type": "box", "layout": "vertical", "spacing": "none", "contents": rows}
     return b
 
 
