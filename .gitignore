@@ -22,3 +22,4 @@ meetings/
 # LINE Bot（NLP 期末新增）
 data/
 logs/
+tests/audio/

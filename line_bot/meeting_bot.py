@@ -40,7 +40,12 @@ from rag_query import query as rag_query                         # noqa: E402
 DATA_DIR = ROOT / "data"
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
 # 轉錄時間 ÷ 音檔長度（Mac CPU + int8 + small 實測值，見 docs/測試紀錄.md），用來估計要等幾分鐘
-WHISPER_RTF = float(os.environ.get("WHISPER_RTF", "0.5"))
+WHISPER_RTF = float(os.environ.get("WHISPER_RTF", "0.3"))
+# Whisper 的提示：放組員姓名和專有名詞，small 模型才不會把「陳芷琳」聽成「陳紙陵」
+WHISPER_PROMPT = os.environ.get("WHISPER_PROMPT", (
+    "以下是一段中文會議錄音，請依照實際語音內容轉錄，不要摘要或改寫。"
+    "與會者可能有：陳又台、陳芷琳、吳子琪。"
+    "常見詞：LINE Bot、Gemini、RAG、Whisper、Demo、簡報、期限、決議、待辦。"))
 KB_LOCK = threading.Lock()          # Chroma 同一時間只讓一個執行緒寫入／查詢
 
 HELP = ("我是 AI 會議助手 🤖\n\n"
@@ -71,7 +76,8 @@ def transcribe_file(path, space_id: str, stamp: str) -> str:
     """沿用 transcribe.py：Mac 沒有 CUDA，會自動用 CPU + int8。"""
     from transcribe import transcribe_audio
     out = space_dir(space_id) / f"transcript_{stamp}.txt"
-    return transcribe_audio(audio_path=str(path), output_path=str(out), model_size=WHISPER_MODEL, device="cpu")
+    return transcribe_audio(audio_path=str(path), output_path=str(out), model_size=WHISPER_MODEL,
+                            custom_prompt=WHISPER_PROMPT, device="cpu")
 
 
 def is_busy_error(e: Exception) -> bool:
@@ -104,7 +110,10 @@ def process_transcript(space_id: str, transcript: str, source: str, stamp: str |
     stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
     t = {}
     t0 = time.time()
-    record = with_retry(analyze_with_gemini, transcript)
+    # 逐字稿常只說「十二月十號」，Gemini 會自己猜年份 → 告訴它錄音日期（存檔的逐字稿不加）
+    dated = (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
+             f"沒說年份就用 {datetime.now():%Y} 年）\n{transcript}")
+    record = with_retry(analyze_with_gemini, dated)
     t["分析"] = time.time() - t0
     path = save_meeting(space_id, record, transcript, source, stamp)
     t0 = time.time()
