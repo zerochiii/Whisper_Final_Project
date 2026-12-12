@@ -34,7 +34,7 @@ from line_bot.line_common import ROOT, Ctx, line, make_line_app, run_bot
 os.chdir(ROOT)                      # memory_store 用相對路徑 ./chroma_db，一律從專案根目錄執行
 
 from analyze_meeting import MeetingRecord, analyze_with_gemini  # noqa: E402
-from memory_store import add_meeting                             # noqa: E402
+from memory_store import add_meeting, delete_meeting, get_vectorstore  # noqa: E402
 from rag_query import query as rag_query                         # noqa: E402
 
 DATA_DIR = ROOT / "data"
@@ -48,7 +48,18 @@ KB_LOCK = threading.Lock()          # Chroma 同一時間只讓一個執行緒�
 
 # 快捷按鈕（Quick Reply）：每則訊息下面都有，不用自己打指令
 MAIN_BUTTONS = [("📝 最新會議", "最新會議"), ("📋 待辦", "待辦"), ("🔍 查詢過去會議", "查詢過去會議"),
-                ("🗂️ 會議列表", "會議列表"), ("👥 成員", "成員"), ("ℹ️ 說明", "說明")]
+                ("🗂️ 會議列表", "會議列表"), ("✏️ 修改", "修改"), ("👥 成員", "成員"), ("ℹ️ 說明", "說明")]
+EDIT_HELP = ("✏️ 修改會議紀錄（編號看「📋 待辦」）\n"
+             "・完成 3　／　未完成 3\n"
+             "・改負責人 3 吳子琪\n"
+             "・改期限 3 12/14\n"
+             "・改內容 3 完成 Word 報告\n"
+             "・改狀態 3 進行中（未開始／進行中／已完成／待確認）\n"
+             "・刪除待辦 3\n"
+             "・新增待辦 陳芷琳 錄 Demo 影片 12/14\n"
+             "・改標題 期末分工會議　／　改日期 12/10（改最新一次會議）\n"
+             "・刪除上一筆（整場會議錄錯時用，會先確認）\n\n"
+             "改完會同步更新知識庫，之後問問題會查到新內容。")
 # 「查詢過去會議」的常見問題（群組裡問題要「？」結尾 Bot 才會回，所以都用「？」結尾）
 QUESTION_BUTTONS = [("上次決定了什麼？", "上次會議決定了什麼？"), ("誰負責哪些工作？", "誰負責哪些工作？"),
                     ("哪些待辦快到期？", "哪些待辦事項快到期了？"), ("遇到哪些問題？", "最近會議提到哪些問題或風險？"),
@@ -63,6 +74,7 @@ HELP = ("我是 AI 會議助手 🤖\n\n"
         "📝 最新會議：最近一次會議的完整紀錄\n"
         "🔍 查詢過去會議：點常見問題，或直接打字問\n"
         "🗂️ 會議列表：最近 5 次會議\n"
+        "✏️ 修改：完成、改負責人、改期限、新增或刪除待辦\n"
         "👥 成員：王小明、李小華　設定成員，錄音比較不會聽錯名字\n"
         "ℹ️ 說明：顯示這段說明\n"
         "（下面的按鈕可以直接點）\n\n"
@@ -207,19 +219,33 @@ def latest_text(space_id: str) -> str:
     return format_record(MeetingRecord.model_validate(load(files[0])))
 
 
-def todos_text(space_id: str) -> str:
-    files = list_meeting_files(space_id)
-    if not files:
-        return "這裡還沒有會議紀錄喔！"
-    lines = []
-    for f in files:
+def all_tasks(space_id: str) -> list[tuple[int, object, int, dict, dict]]:
+    """這個空間的所有待辦，從最舊的會議開始編號（新增會議不會讓舊編號改變）。
+    回傳 [(編號, json 路徑, 在該會議的第幾項, 待辦 dict, 會議 dict)]"""
+    out, n = [], 0
+    for f in reversed(list_meeting_files(space_id)):
         m = load(f)
-        for t in m.get("tasks", []):
-            if t.get("status") != "已完成":
-                lines.append(f"・{t.get('owner', '未指定')}：{t.get('task', '')}"
-                             f"（期限：{t.get('deadline') or '未指定'}，{t.get('status', '待確認')}）"
-                             f"〔{m.get('meeting_date') or m.get('created_at', '')[:10]}〕")
-    return "📋 尚未完成的待辦事項\n" + ("\n".join(lines) if lines else "全部都完成了 🎉")
+        for i, t in enumerate(m.get("tasks", [])):
+            n += 1
+            out.append((n, f, i, t, m))
+    return out
+
+
+def task_line(no: int, t: dict) -> str:
+    return (f"#{no} {t.get('owner', '未指定')}：{t.get('task', '')}"
+            f"（期限：{t.get('deadline') or '未指定'}，{t.get('status', '待確認')}）")
+
+
+def todos_text(space_id: str) -> str:
+    tasks = all_tasks(space_id)
+    if not tasks:
+        return "這裡還沒有會議紀錄喔！"
+    lines = [task_line(no, t) + f"〔{m.get('meeting_date') or m.get('created_at', '')[:10]}〕"
+             for no, _, _, t, m in tasks if t.get("status") != "已完成"]
+    done = sum(1 for *_, t, _m in tasks if t.get("status") == "已完成")
+    return ("📋 尚未完成的待辦事項\n" + ("\n".join(lines) if lines else "全部都完成了 🎉")
+            + f"\n\n（已完成 {done} 項）修改：完成 編號、改負責人 編號 名字、改期限 編號 12/14、"
+              "改內容 編號 內容、刪除待辦 編號、新增待辦 負責人 內容 期限")
 
 
 def meetings_text(space_id: str, n: int = 5) -> str:
@@ -233,6 +259,164 @@ def meetings_text(space_id: str, n: int = 5) -> str:
                      f"   {m.get('meeting_date') or '日期未指定'}｜待辦 {len(m.get('tasks', []))} 項"
                      f"｜{'語音' if m.get('source') == 'audio' else '文字'}")
     return f"🗂️ 最近 {len(files)} 次會議\n" + "\n".join(lines)
+
+
+# ================================================================ 修改會議紀錄與待辦（B0）
+STATUSES = ("未開始", "進行中", "已完成", "待確認")
+pending_delete: dict[str, tuple[float, object]] = {}      # space_id → (時間, 等待確認刪除的 json)
+
+
+def norm_date(s: str) -> str:
+    """12/14、12-14、2026/12/14 → 2026-12-14；看不懂就原樣保留。"""
+    s = s.strip()
+    m = re.fullmatch(r"(?:(\d{4})[/-])?(\d{1,2})[/-](\d{1,2})", s)
+    if not m:
+        return s
+    y = int(m.group(1) or datetime.now().year)
+    return f"{y:04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+
+
+def reindex(space_id: str, path) -> None:
+    """JSON 改過之後：刪掉知識庫裡這場會議的舊資料，再重新存入，RAG 才會查到新內容。"""
+    with KB_LOCK:
+        n = delete_meeting(str(path), space_id=space_id)
+        if n == 0:          # 舊資料沒有 source 欄位 → 改用 空間＋標題＋日期 找
+            m = load(path)
+            db = get_vectorstore()
+            where = {"$and": [{"space_id": space_id}, {"title": m.get("meeting_title", "")},
+                              {"date": m.get("meeting_date") or "unknown"}]}
+            ids = db._collection.get(where=where)["ids"]
+            if ids:
+                db._collection.delete(ids=ids)
+            n = len(ids)
+        added = with_retry(add_meeting, str(path), space_id=space_id)
+    print(f"   ♻️ 重建知識庫：刪 {n} 筆、加 {added} 筆 → {path.name}", flush=True)
+
+
+def save_edit(space_id: str, path, m: dict, who: str | None, action: str) -> None:
+    m.setdefault("edit_log", []).append(
+        {"time": datetime.now().isoformat(timespec="seconds"), "user": (who or "")[:8], "action": action})
+    path.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+    reindex(space_id, path)
+
+
+def find_task(space_id: str, no: int):
+    for item in all_tasks(space_id):
+        if item[0] == no:
+            return item
+    return None
+
+
+def edit_task(space_id: str, who: str | None, cmd: str, no: int, value: str = "") -> str:
+    item = find_task(space_id, no)
+    if not item:
+        return f"找不到 #{no}，請先按「📋 待辦」看編號。"
+    _, path, i, t, m = item
+    before = task_line(no, t)
+    if cmd == "完成":
+        t["status"] = "已完成"
+    elif cmd == "未完成":
+        t["status"] = "進行中"
+    elif cmd == "改狀態":
+        if value not in STATUSES:
+            return "狀態只能是：" + "、".join(STATUSES)
+        t["status"] = value
+    elif cmd == "改負責人":
+        t["owner"] = value
+    elif cmd == "改期限":
+        t["deadline"] = norm_date(value)
+    elif cmd == "改內容":
+        t["task"] = value
+    elif cmd == "刪除待辦":
+        m["tasks"].pop(i)
+        save_edit(space_id, path, m, who, f"刪除待辦：{before}")
+        return f"🗑️ 已刪除：{before}\n（之後的編號會往前移一號，請重新按「📋 待辦」查看）"
+    m["tasks"][i] = t
+    save_edit(space_id, path, m, who, f"{cmd}：{before} → {task_line(no, t)}")
+    return f"✏️ 已更新\n{task_line(no, t)}"
+
+
+def add_task(space_id: str, who: str | None, args: str) -> str:
+    files = list_meeting_files(space_id)
+    if not files:
+        return "這裡還沒有會議紀錄，沒辦法新增待辦喔！"
+    parts = args.split()
+    if len(parts) < 2:
+        return "格式：新增待辦 負責人 內容 期限（期限可省略）\n例如：新增待辦 陳芷琳 錄 Demo 影片 12/14"
+    deadline = None
+    if re.fullmatch(r"(\d{4}[/-])?\d{1,2}[/-]\d{1,2}", parts[-1]) and len(parts) >= 3:
+        deadline = norm_date(parts.pop())
+    owner, task = parts[0], " ".join(parts[1:])
+    path = files[0]
+    m = load(path)
+    t = {"owner": owner, "task": task, "deadline": deadline, "status": "未開始", "evidence": "手動新增"}
+    m.setdefault("tasks", []).append(t)
+    save_edit(space_id, path, m, who, f"新增待辦：{owner}：{task}")
+    no = all_tasks(space_id)[-1][0] if path == list_meeting_files(space_id)[0] else "?"
+    return f"➕ 已加到「{m.get('meeting_title', '最新會議')}」\n{task_line(no, t)}"
+
+
+def edit_latest(space_id: str, who: str | None, field: str, value: str) -> str:
+    files = list_meeting_files(space_id)
+    if not files:
+        return "這裡還沒有會議紀錄喔！"
+    path = files[0]
+    m = load(path)
+    key = {"改標題": "meeting_title", "改日期": "meeting_date"}[field]
+    old = m.get(key)
+    m[key] = norm_date(value) if key == "meeting_date" else value
+    save_edit(space_id, path, m, who, f"{field}：{old} → {m[key]}")
+    return f"✏️ 最新會議已更新：{old} → {m[key]}"
+
+
+def ask_delete_latest(space_id: str):
+    files = list_meeting_files(space_id)
+    if not files:
+        return "這裡還沒有會議紀錄喔！"
+    pending_delete[space_id] = (time.time(), files[0])
+    m = load(files[0])
+    return (f"確定要刪除「{m.get('meeting_title', '未命名會議')}」（{m.get('meeting_date') or '日期未指定'}）嗎？\n"
+            "會從會議紀錄和知識庫一起移除，刪掉就救不回來。2 分鐘內有效。",
+            [("🗑️ 確定刪除", "確定刪除"), ("取消", "取消刪除")])
+
+
+def confirm_delete(space_id: str) -> str:
+    ts, path = pending_delete.pop(space_id, (0, None))
+    if not path or time.time() - ts > 120 or not path.exists():
+        return "沒有等待刪除的會議（或已超過 2 分鐘），請重新按「刪除上一筆」。"
+    m = load(path)
+    with KB_LOCK:
+        n = delete_meeting(str(path), space_id=space_id)
+    path.unlink()
+    print(f"   🗑️ 刪除會議 {path.name}（知識庫 {n} 筆）", flush=True)
+    return f"🗑️ 已刪除「{m.get('meeting_title', '未命名會議')}」"
+
+
+EDIT_RE = re.compile(r"^(完成|未完成|改狀態|改負責人|改期限|改內容|刪除待辦)\s*#?(\d+)\s*(.*)$", re.S)
+
+
+def handle_edit(ctx: Ctx, t: str):
+    """修改類指令；不是修改指令就回傳 None。"""
+    m = EDIT_RE.match(t)
+    if m:
+        cmd, no, value = m.group(1), int(m.group(2)), m.group(3).strip()
+        if cmd in ("改狀態", "改負責人", "改期限", "改內容") and not value:
+            return f"請在編號後面加上新的內容，例如「{cmd} {no} …」"
+        return edit_task(ctx.space_id, ctx.user_id, cmd, no, value)
+    if t.startswith("新增待辦"):
+        return add_task(ctx.space_id, ctx.user_id, t[4:].strip())
+    for field in ("改標題", "改日期"):
+        if t.startswith(field):
+            value = t[len(field):].strip(" ：:")
+            return edit_latest(ctx.space_id, ctx.user_id, field, value) if value else f"格式：{field} 新的內容"
+    if t in ("刪除上一筆", "刪除最新會議"):
+        return ask_delete_latest(ctx.space_id)
+    if t == "確定刪除":
+        return confirm_delete(ctx.space_id)
+    if t == "取消刪除":
+        pending_delete.pop(ctx.space_id, None)
+        return "好的，沒有刪除。"
+    return None
 
 
 # ================================================================ 轉錄佇列（一次只轉一個）
@@ -310,6 +494,11 @@ async def on_text(ctx: Ctx, text: str):
     if t in ("查詢過去會議", "查詢", "問問題"):
         tip = "請點下面的常見問題，或直接打字問我" + ("（群組裡請用「問」開頭或「？」結尾）" if ctx.is_group else "") + "："
         return tip, QUESTION_BUTTONS
+    if t in ("修改", "修改說明", "編輯"):
+        return EDIT_HELP, [("📋 待辦", "待辦"), ("🗑️ 刪除上一筆", "刪除上一筆"), ("⬅️ 回主選單", "說明")]
+    edited = await asyncio.to_thread(handle_edit, ctx, t)
+    if edited is not None:
+        return edited
     if t.startswith("成員"):
         names = [n for n in re.split(r"[、,，\s]+", re.sub(r"^成員\s*[:：]?", "", t)) if n]
         if not names:

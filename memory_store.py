@@ -222,11 +222,26 @@ def add_meeting(json_path: str, space_id: str = DEFAULT_SPACE) -> int:
     if not docs:
         return 0
 
+    # NLP 期末新增：記下來自哪個 JSON 檔，修改或刪除這場會議時才找得到它的資料
+    source = os.path.basename(json_path)
+    for doc in docs:
+        doc.metadata["source"] = source
+
     db = get_vectorstore()
     ids = [f"meeting-{uuid.uuid4().hex}" for _ in docs]
     db.add_documents(docs, ids=ids)
 
     return len(docs)
+
+
+def delete_meeting(json_path: str, space_id: str = DEFAULT_SPACE) -> int:
+    """NLP 期末新增：刪掉某一場會議在知識庫裡的所有資料，回傳刪除筆數。"""
+    db = get_vectorstore()
+    where = {"$and": [{"space_id": space_id}, {"source": os.path.basename(json_path)}]}
+    ids = db._collection.get(where=where)["ids"]
+    if ids:
+        db._collection.delete(ids=ids)
+    return len(ids)
 
 
 if __name__ == "__main__":
