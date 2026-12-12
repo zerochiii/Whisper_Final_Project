@@ -72,7 +72,7 @@ def main():
 
     checks = []
     for label, space, q, should, should_not in [
-        ("A 查自己的待辦", SPACE_A, "陳芷琳負責什麼？期限是什麼時候？", "芷琳", "籃球"),
+        ("A 查自己的待辦", SPACE_A, "陳芷琳負責什麼？期限是什麼時候？", "提示詞", "籃球"),
         ("A 查決議", SPACE_A, "Demo 網路不穩的話要怎麼辦？", "文字", "籃球"),
         ("A 查 B 的內容", SPACE_A, "誰負責借場地？", None, "王小明"),
         ("B 查 A 的內容", SPACE_B, "陳又台負責什麼？", None, "語音轉錄"),
