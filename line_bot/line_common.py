@@ -9,6 +9,8 @@
   - 新增 push()：轉錄要好幾分鐘，reply token 會過期，結果改用 Push 傳
   - 新增 Ctx：記錄訊息來自一對一或群組，決定 space_id（知識庫空間）與 push 對象
   - 新增 JoinEvent：被拉進群組時打招呼；群組裡看不懂的訊息（貼圖、圖片）不回覆，避免洗版
+  - 快捷按鈕（Quick Reply）：每則 reply / push 的最後一則自動帶上 default_quick；
+    handler 也可以回傳 (文字, [(按鈕文字, 送出的文字), …]) 換成專屬按鈕
 """
 
 import os
@@ -123,6 +125,7 @@ class LineClient:
     def __init__(self):
         self._api = None
         self._blob = None
+        self.default_quick: list[tuple[str, str]] = []      # 每則訊息下面的快捷按鈕
 
     def api(self):
         if self._api is None:
@@ -136,12 +139,20 @@ class LineClient:
             self._blob = AsyncMessagingApiBlob(AsyncApiClient(line_config()))
         return self._blob
 
-    @staticmethod
-    def to_messages(out) -> list:
-        from linebot.v3.messaging import TextMessage
+    def to_messages(self, out) -> list:
+        """str → 切成最多 5 則；(str, 按鈕) → 用指定按鈕；最後一則加上快捷按鈕（Quick Reply）。"""
+        from linebot.v3.messaging import TextMessage, QuickReply, QuickReplyItem, MessageAction
+        quick = self.default_quick
+        if isinstance(out, tuple):
+            out, quick = out
         if isinstance(out, str):
-            return [TextMessage(text=t) for t in split_for_line(out)]
-        return [TextMessage(text=x) if isinstance(x, str) else x for x in out][:5]
+            msgs = [TextMessage(text=t) for t in split_for_line(out)]
+        else:
+            msgs = [TextMessage(text=x) if isinstance(x, str) else x for x in out][:5]
+        if quick and isinstance(msgs[-1], TextMessage):
+            msgs[-1].quick_reply = QuickReply(items=[
+                QuickReplyItem(action=MessageAction(label=label[:20], text=text)) for label, text in quick[:13]])
+        return msgs
 
     async def reply(self, token: str, out) -> None:
         from linebot.v3.messaging import ReplyMessageRequest
@@ -249,6 +260,8 @@ def make_line_app(on_text, on_audio, title: str = "LINE Bot", on_follow=None, on
                     return                       # 群組裡的貼圖、圖片不回，避免洗版
             if out:
                 await line.reply(token, out)
+                if isinstance(out, tuple):
+                    out = out[0]
                 preview = out if isinstance(out, str) else " / ".join(
                     x if isinstance(x, str) else getattr(x, "text", type(x).__name__) for x in out)
                 print(f"📤 回覆（{time.time() - t0:.1f}s）：{preview[:80]}", flush=True)

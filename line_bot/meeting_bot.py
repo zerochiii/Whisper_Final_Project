@@ -46,14 +46,26 @@ DEFAULT_MEMBERS = [m for m in re.split(r"[、,，\s]+", os.environ.get("MEETING_
 WHISPER_TERMS = "LINE Bot、Gemini、RAG、Whisper、Demo、簡報、期限、決議、待辦"
 KB_LOCK = threading.Lock()          # Chroma 同一時間只讓一個執行緒寫入／查詢
 
+# 快捷按鈕（Quick Reply）：每則訊息下面都有，不用自己打指令
+MAIN_BUTTONS = [("📝 最新會議", "最新會議"), ("📋 待辦", "待辦"), ("🔍 查詢過去會議", "查詢過去會議"),
+                ("🗂️ 會議列表", "會議列表"), ("👥 成員", "成員"), ("ℹ️ 說明", "說明")]
+# 「查詢過去會議」的常見問題（群組裡問題要「？」結尾 Bot 才會回，所以都用「？」結尾）
+QUESTION_BUTTONS = [("上次決定了什麼？", "上次會議決定了什麼？"), ("誰負責哪些工作？", "誰負責哪些工作？"),
+                    ("哪些待辦快到期？", "哪些待辦事項快到期了？"), ("遇到哪些問題？", "最近會議提到哪些問題或風險？"),
+                    ("下一步要做什麼？", "下一步要做什麼？"), ("⬅️ 回主選單", "說明")]
+line.default_quick = MAIN_BUTTONS
+
 HELP = ("我是 AI 會議助手 🤖\n\n"
         "🎙️ 傳語音訊息或音檔（.m4a、.mp3、.wav）：我會轉成逐字稿、整理成會議紀錄，完成後傳給你\n"
         "📝 紀錄：內容……　直接把文字當會議內容整理\n"
         "❓ 直接問問題，例如「誰負責前端？」（群組裡請用「問」開頭或「？」結尾）\n"
         "📋 待辦：列出還沒完成的待辦事項\n"
+        "📝 最新會議：最近一次會議的完整紀錄\n"
+        "🔍 查詢過去會議：點常見問題，或直接打字問\n"
         "🗂️ 會議列表：最近 5 次會議\n"
         "👥 成員：王小明、李小華　設定成員，錄音比較不會聽錯名字\n"
-        "ℹ️ 說明：顯示這段說明\n\n"
+        "ℹ️ 說明：顯示這段說明\n"
+        "（下面的按鈕可以直接點）\n\n"
         "每個群組、每個人的會議紀錄分開存，不會互相查到。")
 
 
@@ -188,6 +200,13 @@ def load(path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def latest_text(space_id: str) -> str:
+    files = list_meeting_files(space_id)
+    if not files:
+        return "這裡還沒有會議紀錄喔！傳語音訊息、音檔，或「紀錄：…」給我。"
+    return format_record(MeetingRecord.model_validate(load(files[0])))
+
+
 def todos_text(space_id: str) -> str:
     files = list_meeting_files(space_id)
     if not files:
@@ -286,6 +305,11 @@ async def on_text(ctx: Ctx, text: str):
         return todos_text(ctx.space_id)
     if t == "會議列表":
         return meetings_text(ctx.space_id)
+    if t in ("最新會議", "上次會議", "最近一次會議"):
+        return latest_text(ctx.space_id)
+    if t in ("查詢過去會議", "查詢", "問問題"):
+        tip = "請點下面的常見問題，或直接打字問我" + ("（群組裡請用「問」開頭或「？」結尾）" if ctx.is_group else "") + "："
+        return tip, QUESTION_BUTTONS
     if t.startswith("成員"):
         names = [n for n in re.split(r"[、,，\s]+", re.sub(r"^成員\s*[:：]?", "", t)) if n]
         if not names:
