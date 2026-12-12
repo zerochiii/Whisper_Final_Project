@@ -47,7 +47,7 @@ def make_audio() -> tuple:
 
 
 def main():
-    log(f"# 離線測試結果（{datetime.now():%Y-%m-%d %H:%M}，Whisper 模型 {bot.WHISPER_MODEL}，CPU + int8）")
+    log(f"# 離線測試結果（{datetime.now():%Y-%m-%d %H:%M}，Whisper 模型 {bot.WHISPER_MODEL}，{bot.WHISPER_DEVICE} + int8）")
     times = {}
 
     t0 = time.time()

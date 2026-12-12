@@ -46,14 +46,41 @@ def log(s: str = "") -> None:
     lines.append(s)
 
 
+def flex_lines(node, out, depth=0):
+    """把 Flex 卡片展開成文字：文字照列，按鈕寫成 [按鈕]。"""
+    if isinstance(node, dict):
+        if node.get("type") == "text":
+            deco = "~~" if node.get("decoration") == "line-through" else ""
+            out.append(deco + node.get("text", "") + deco)
+        elif node.get("type") == "button":
+            a = node.get("action", {})
+            out.append(f"[{a.get('label')}]（{a.get('type')}：{a.get('data') or a.get('text')}）")
+        elif node.get("type") == "separator":
+            out.append("────")
+        elif node.get("type") == "bubble":
+            out.append("┌─ 卡片 ─────")
+            for k in ("header", "body", "footer"):
+                if k in node:
+                    flex_lines(node[k], out, depth)
+            out.append("└───────────")
+            return out
+        for c in node.get("contents", []) if isinstance(node.get("contents"), list) else []:
+            flex_lines(c, out, depth + 1)
+    return out
+
+
 def show(kind: str, to: str, out, dt: float) -> None:
     msgs = lc.line.to_messages(out)
     log(f"\n**🤖 Bot {kind}**（{dt:.1f}s，{len(msgs)} 則）")
     for m in msgs:
-        log("```\n" + m.text + "\n```")
+        if getattr(m, "alt_text", None):
+            log(f"（Flex 卡片，通知文字：{m.alt_text[:60]}…）\n```\n" + "\n".join(flex_lines(m.contents.to_dict(), [])) + "\n```")
+        else:
+            log("```\n" + m.text + "\n```")
     q = msgs[-1].quick_reply
     if q:
-        log("按鈕：" + "｜".join(f"`{i.action.label}`" for i in q.items))
+        log("按鈕：" + "｜".join(f"`{i.action.label}`" + (f"(postback)" if i.action.type == "postback" else
+                                 "(日期選擇器)" if i.action.type == "datetimepicker" else "") for i in q.items))
 
 
 # ---------------------------------------------------------------- 把呼叫 LINE 的動作換成記錄
@@ -124,6 +151,21 @@ def file_event(path, name: str, kind="user", uid=USER) -> dict:
     return {**e, "type": "message", "message": {"type": "file", "id": mid, "fileName": name, "fileSize": 1000}}
 
 
+def postback_event(data: dict, params: dict | None = None, kind="user", uid=USER) -> dict:
+    from urllib.parse import urlencode
+    pbk = {"data": urlencode(data)}
+    if params:
+        pbk["params"] = params
+    return {**base(kind, uid), "type": "postback", "postback": pbk}
+
+
+def tid_of(space: str, keyword: str) -> str:
+    for no, _f, _i, t, _m in bot.all_tasks(space):
+        if keyword in t.get("task", "") and t.get("status") != "已完成":
+            return t["id"]
+    raise LookupError(keyword)
+
+
 def join_event() -> dict:
     e = base("group")
     e["source"] = {"type": "group", "groupId": GROUP}
@@ -179,8 +221,19 @@ async def main():
                    "事先建立上一次會議（紀錄：）")
         await send(c, audio_event(demo_m4a, demo_s), "傳 Demo 語音")
         await wait_queue()
-        await send(c, text_event("待辦"), "點「📋 待辦」")
-        await send(c, text_event("完成 1"), "點「✅ #1」")
+        await send(c, text_event("待辦"), "點「📋 待辦」（待辦卡片）")
+        await send(c, postback_event({"act": "done", "tid": tid_of(USER, "簡報初稿")}), "卡片上按「✅ 完成」（子琪簡報初稿）")
+        tid = tid_of(USER, "Word")
+        await send(c, postback_event({"act": "edit", "tid": tid}), "卡片上按「✏️ 修改」（Word 報告）")
+        await send(c, postback_event({"act": "owner_menu", "tid": tid}), "按「👤 負責人」")
+        await send(c, postback_event({"act": "owner", "tid": tid, "v": "陳芷琳"}), "選「👤 陳芷琳」")
+        await send(c, postback_event({"act": "deadline", "tid": tid}, {"date": "2026-12-15"}), "日期選擇器選 12/15")
+        await send(c, postback_event({"act": "content", "tid": tid}), "按「📝 內容」")
+        await send(c, text_event("完成 Word 期末報告（含測試紀錄）"), "打字輸入新內容")
+        await send(c, postback_event({"act": "status_menu", "tid": tid}), "按「🔄 狀態」")
+        await send(c, postback_event({"act": "status", "tid": tid, "v": "進行中"}), "選「進行中」")
+        await send(c, text_event("逐字稿"), "點「📄 逐字稿」")
+        await send(c, text_event("更多"), "點「☰ 更多」")
         await send(c, text_event("查詢過去會議"), "點「🔍 查詢過去會議」")
         await send(c, text_event("誰負責哪些工作？"), "點「誰負責哪些工作？」")
         await send(c, text_event("Demo 要在什麼時候彩排？"), "打字問問題")
@@ -189,8 +242,11 @@ async def main():
         log("\n## 二、其他功能")
         await send(c, text_event("最新會議"), "點「📝 最新會議」")
         await send(c, text_event("會議列表"), "點「🗂️ 會議列表」")
-        await send(c, text_event("修改"), "點「✏️ 修改」")
-        await send(c, text_event("改負責人 4 吳子琪"), "改負責人")
+        await send(c, text_event("修改"), "點「✏️ 修改說明」")
+        tid2 = tid_of(USER, "RAG")
+        await send(c, postback_event({"act": "del_ask", "tid": tid2}), "按「🗑️ 刪除」（RAG 測試）")
+        await send(c, postback_event({"act": "del", "tid": tid2}), "按「🗑️ 確定刪除」")
+        await send(c, postback_event({"act": "done", "tid": tid2}), "舊卡片上按已刪除那項的「完成」（應該說已不存在）")
         await send(c, text_event("成員"), "點「👥 成員」")
         await send(c, audio_event(demo_m4a, demo_s), "同一段語音再傳一次（防重複）")
         await wait_queue()

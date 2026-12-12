@@ -10,7 +10,8 @@
   - 新增 Ctx：記錄訊息來自一對一或群組，決定 space_id（知識庫空間）與 push 對象
   - 新增 JoinEvent：被拉進群組時打招呼；群組裡看不懂的訊息（貼圖、圖片）不回覆，避免洗版
   - 快捷按鈕（Quick Reply）：每則 reply / push 的最後一則自動帶上 default_quick；
-    handler 也可以回傳 (文字, [(按鈕文字, 送出的文字), …]) 換成專屬按鈕
+    handler 也可以回傳 (內容, 按鈕) 換成專屬按鈕。按鈕可以是 (文字, 送出的文字) 或 postback／日期選擇器動作
+  - Flex 卡片、Postback 事件（按鈕在背景送資料，聊天室不會多出一則指令文字）
 """
 
 import os
@@ -154,9 +155,18 @@ class LineClient:
             self._blob = AsyncMessagingApiBlob(AsyncApiClient(line_config()))
         return self._blob
 
+    @staticmethod
+    def quick_item(b):
+        """快捷按鈕：(文字, 送出的文字) → 傳文字；或直接給 PostbackAction／DatetimePickerAction。"""
+        from linebot.v3.messaging import QuickReplyItem, MessageAction
+        if isinstance(b, tuple):
+            label, text = b
+            b = MessageAction(label=label if len(label) <= 20 else label[:19] + "…", text=text)
+        return QuickReplyItem(action=b)
+
     def to_messages(self, out) -> list:
-        """str → 切成最多 5 則；(str, 按鈕) → 用指定按鈕；最後一則加上快捷按鈕（Quick Reply）。"""
-        from linebot.v3.messaging import TextMessage, QuickReply, QuickReplyItem, MessageAction
+        """str → 切成最多 5 則；(內容, 按鈕) → 用指定按鈕；最後一則（文字或 Flex 卡片）加上快捷按鈕。"""
+        from linebot.v3.messaging import TextMessage, QuickReply
         quick = self.default_quick
         if isinstance(out, tuple):
             out, quick = out
@@ -164,10 +174,8 @@ class LineClient:
             msgs = [TextMessage(text=t) for t in split_for_line(out)]
         else:
             msgs = [TextMessage(text=x) if isinstance(x, str) else x for x in out][:5]
-        if quick and isinstance(msgs[-1], TextMessage):
-            msgs[-1].quick_reply = QuickReply(items=[
-                QuickReplyItem(action=MessageAction(label=label if len(label) <= 20 else label[:19] + "…", text=text))
-                for label, text in quick[:13]])
+        if quick and hasattr(msgs[-1], "quick_reply"):
+            msgs[-1].quick_reply = QuickReply(items=[self.quick_item(b) for b in quick[:13]])
         return msgs
 
     async def reply(self, token: str, out) -> None:
@@ -179,6 +187,7 @@ class LineClient:
         from linebot.v3.messaging import PushMessageRequest
         msgs = self.to_messages(out)
         await self.api().push_message(PushMessageRequest(to=to, messages=msgs))
+        print(f"   推播內容：{preview(msgs)[:80]}", flush=True)
         print(f"📨 推播 {len(msgs)} 則 → {to[:8]}…", flush=True)
 
     async def loading(self, user_id: str, seconds: int = 20) -> None:
@@ -203,21 +212,33 @@ line = LineClient()
 
 
 # ---------------------------------------------------------------- FastAPI app
+def preview(out) -> str:
+    """log 用：把要送出的內容縮成一行。"""
+    if isinstance(out, tuple):
+        out = out[0]
+    if isinstance(out, str):
+        return out
+    return " / ".join(x if isinstance(x, str) else getattr(x, "text", None) or getattr(x, "alt_text", None)
+                      or type(x).__name__ for x in out)
+
+
 def make_line_app(on_text, on_audio, title: str = "LINE Bot", on_follow=None, on_join=None,
-                  on_startup=None, loading_seconds: int = 20):
+                  on_startup=None, on_postback=None, loading_seconds: int = 20):
     """把「收 webhook → 驗簽章 → 背景處理 → 回覆」包成一個 FastAPI app。
 
     on_text(ctx, text)                       -> 要回覆的內容（str / list）；回傳 None 表示不回覆
     on_audio(ctx, path, duration_ms, name)   -> 要回覆的內容（通常是「收到，排隊中」）
     on_follow(ctx) / on_join(ctx)            -> 加好友／被拉進群組時的招呼
     on_startup()                             -> 伺服器啟動後執行（例如啟動轉錄佇列）
+    on_postback(ctx, data: dict, params)     -> 按下 postback 按鈕／日期選擇器（data 已拆成 dict）
     """
     from contextlib import asynccontextmanager
     from fastapi import FastAPI, Request, BackgroundTasks, HTTPException
     from linebot.v3 import WebhookParser
     from linebot.v3.exceptions import InvalidSignatureError
     from linebot.v3.webhooks import (MessageEvent, TextMessageContent, AudioMessageContent,
-                                     FileMessageContent, FollowEvent, JoinEvent)
+                                     FileMessageContent, FollowEvent, JoinEvent, PostbackEvent)
+    from urllib.parse import parse_qsl
 
     need_line_keys()
     parser = WebhookParser(LINE_CHANNEL_SECRET)
@@ -243,6 +264,15 @@ def make_line_app(on_text, on_audio, title: str = "LINE Bot", on_follow=None, on
                 print(f"\n👥 被加入 {ctx.short}", flush=True)
                 if on_join:
                     await line.reply(token, await on_join(ctx))
+                return
+            if isinstance(event, PostbackEvent) and on_postback:
+                data = dict(parse_qsl(event.postback.data))
+                params = event.postback.params or {}
+                print(f"\n🔘 {ctx.short} 按鈕：{data}{' ' + str(params) if params else ''}", flush=True)
+                out = await on_postback(ctx, data, params)
+                if out:
+                    await line.reply(token, out)
+                    print(f"📤 回覆（{time.time() - t0:.1f}s）：{preview(out)[:80]}", flush=True)
                 return
             if not isinstance(event, MessageEvent):
                 return
@@ -277,11 +307,7 @@ def make_line_app(on_text, on_audio, title: str = "LINE Bot", on_follow=None, on
                     return                       # 群組裡的貼圖、圖片不回，避免洗版
             if out:
                 await line.reply(token, out)
-                if isinstance(out, tuple):
-                    out = out[0]
-                preview = out if isinstance(out, str) else " / ".join(
-                    x if isinstance(x, str) else getattr(x, "text", type(x).__name__) for x in out)
-                print(f"📤 回覆（{time.time() - t0:.1f}s）：{preview[:80]}", flush=True)
+                print(f"📤 回覆（{time.time() - t0:.1f}s）：{preview(out)[:80]}", flush=True)
         except Exception as e:
             print(f"❌ 處理訊息失敗：{type(e).__name__}: {e}", flush=True)
             if token:
