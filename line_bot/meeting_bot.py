@@ -41,11 +41,9 @@ DATA_DIR = ROOT / "data"
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
 # 轉錄時間 ÷ 音檔長度（Mac CPU + int8 + small 實測值，見 docs/測試紀錄.md），用來估計要等幾分鐘
 WHISPER_RTF = float(os.environ.get("WHISPER_RTF", "0.3"))
-# Whisper 的提示：放組員姓名和專有名詞，small 模型才不會把「陳芷琳」聽成「陳紙陵」
-WHISPER_PROMPT = os.environ.get("WHISPER_PROMPT", (
-    "以下是一段中文會議錄音，請依照實際語音內容轉錄，不要摘要或改寫。"
-    "與會者可能有：陳又台、陳芷琳、吳子琪。"
-    "常見詞：LINE Bot、Gemini、RAG、Whisper、Demo、簡報、期限、決議、待辦。"))
+# 預設成員（每個群組可以用「成員：A、B、C」改成自己的）
+DEFAULT_MEMBERS = [m for m in re.split(r"[、,，\s]+", os.environ.get("MEETING_MEMBERS", "陳又台、陳芷琳、吳子琪")) if m]
+WHISPER_TERMS = "LINE Bot、Gemini、RAG、Whisper、Demo、簡報、期限、決議、待辦"
 KB_LOCK = threading.Lock()          # Chroma 同一時間只讓一個執行緒寫入／查詢
 
 HELP = ("我是 AI 會議助手 🤖\n\n"
@@ -54,6 +52,7 @@ HELP = ("我是 AI 會議助手 🤖\n\n"
         "❓ 直接問問題，例如「誰負責前端？」（群組裡請用「問」開頭或「？」結尾）\n"
         "📋 待辦：列出還沒完成的待辦事項\n"
         "🗂️ 會議列表：最近 5 次會議\n"
+        "👥 成員：王小明、李小華　設定成員，錄音比較不會聽錯名字\n"
         "ℹ️ 說明：顯示這段說明\n\n"
         "每個群組、每個人的會議紀錄分開存，不會互相查到。")
 
@@ -72,12 +71,34 @@ def audio_seconds(path) -> float:
         return (f.duration or 0) / 1_000_000
 
 
+def get_members(space_id: str) -> list[str]:
+    f = DATA_DIR / space_id / "members.json"
+    return json.loads(f.read_text(encoding="utf-8")) if f.is_file() else DEFAULT_MEMBERS
+
+
+def set_members(space_id: str, members: list[str]) -> None:
+    (space_dir(space_id) / "members.json").write_text(json.dumps(members, ensure_ascii=False), encoding="utf-8")
+
+
+def given_names(members: list[str]) -> list[str]:
+    """開會時大家只叫名字：陳又台 → 又台。"""
+    return [m[1:] for m in members if len(m) == 3]
+
+
+def whisper_prompt(space_id: str) -> str:
+    """Whisper 的提示：全名＋名字＋專有名詞，small 模型比較不會把「芷琳」聽成「紙陵」。"""
+    ms = get_members(space_id)
+    return os.environ.get("WHISPER_PROMPT") or (
+        "以下是一段中文會議錄音，請依照實際語音內容轉錄，不要摘要或改寫。"
+        f"與會者：{'、'.join(ms)}，平常叫他們{'、'.join(given_names(ms))}。常見詞：{WHISPER_TERMS}。")
+
+
 def transcribe_file(path, space_id: str, stamp: str) -> str:
     """沿用 transcribe.py：Mac 沒有 CUDA，會自動用 CPU + int8。"""
     from transcribe import transcribe_audio
     out = space_dir(space_id) / f"transcript_{stamp}.txt"
     return transcribe_audio(audio_path=str(path), output_path=str(out), model_size=WHISPER_MODEL,
-                            custom_prompt=WHISPER_PROMPT, device="cpu")
+                            custom_prompt=whisper_prompt(space_id), device="cpu")
 
 
 def is_busy_error(e: Exception) -> bool:
@@ -111,9 +132,15 @@ def process_transcript(space_id: str, transcript: str, source: str, stamp: str |
     t = {}
     t0 = time.time()
     # 逐字稿常只說「十二月十號」，Gemini 會自己猜年份 → 告訴它錄音日期（存檔的逐字稿不加）
-    dated = (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
-             f"沒說年份就用 {datetime.now():%Y} 年）\n{transcript}")
-    record = with_retry(analyze_with_gemini, dated)
+    # 語音轉錄常把人名聽成發音相近的詞（子琪→仔細、又台→又臺灣）→ 附上成員名單，讓 Gemini 依語意更正
+    ms = get_members(space_id)
+    hint = (f"（錄音日期：{datetime.now():%Y-%m-%d}。逐字稿有說會議日期就以逐字稿為準，"
+            f"沒說年份就用 {datetime.now():%Y} 年。\n"
+            f"與會成員：{'、'.join(ms)}（也可能只叫名字：{'、'.join(given_names(ms))}）。"
+            "逐字稿是語音辨識的結果，人名常被聽成發音相近的詞；如果某個詞在句子裡明顯是當人名用"
+            "（例如當主詞去負責某件事），請改成成員名單裡發音最接近的人，負責人一律寫全名。"
+            "不是當人名用的詞不要改。）")
+    record = with_retry(analyze_with_gemini, f"{hint}\n{transcript}")
     t["分析"] = time.time() - t0
     path = save_meeting(space_id, record, transcript, source, stamp)
     t0 = time.time()
@@ -227,8 +254,8 @@ async def worker():
                 print(f"   連錯誤訊息都推播失敗：{type(e2).__name__}: {e2}", flush=True)
         finally:
             busy["now"] = False
-            try:
-                path.unlink(missing_ok=True)          # 刪掉下載的暫存音檔
+            try:                                       # 錄音留在 data/<space_id>/，之後可以換模型重新測試
+                path.rename(space_dir(ctx.space_id) / f"audio_{stamp}{path.suffix}")
             except Exception:
                 pass
             queue.task_done()
@@ -255,10 +282,16 @@ async def on_text(ctx: Ctx, text: str):
     t = text.strip()
     if t in ("說明", "/help", "help", "使用說明"):
         return HELP
-    if t == "待辦":
+    if t in ("待辦", "代辦"):
         return todos_text(ctx.space_id)
     if t == "會議列表":
         return meetings_text(ctx.space_id)
+    if t.startswith("成員"):
+        names = [n for n in re.split(r"[、,，\s]+", re.sub(r"^成員\s*[:：]?", "", t)) if n]
+        if not names:
+            return "目前的成員：" + "、".join(get_members(ctx.space_id)) + "\n要修改請傳「成員：王小明、李小華」"
+        set_members(ctx.space_id, names)
+        return "好的 👍 這裡的成員設定為：" + "、".join(names) + "\n之後的錄音會優先辨識這些名字。"
     if t.startswith("紀錄"):
         body = RECORD_RE.sub("", t, count=1).strip()
         if len(body) < 10:
