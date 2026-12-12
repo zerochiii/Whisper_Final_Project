@@ -55,6 +55,11 @@ def flex_lines(node, out, depth=0):
         elif node.get("type") == "button":
             a = node.get("action", {})
             out.append(f"[{a.get('label')}]（{a.get('type')}：{a.get('data') or a.get('text')}）")
+        elif node.get("type") == "box" and node.get("action"):
+            a = node["action"]
+            inner = flex_lines({k: v for k, v in node.items() if k != "action"}, [], depth)
+            out.append(" ".join(inner) + f" [{a.get('label')}]（{a.get('type')}：{a.get('data') or a.get('text')}）")
+            return out
         elif node.get("type") == "separator":
             out.append("────")
         elif node.get("type") == "bubble":

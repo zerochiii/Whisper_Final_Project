@@ -661,17 +661,11 @@ def follow_up(space_id: str) -> str:
             result, ev = "已完成", "已手動標記完成"
         else:
             result, ev = (c.result, c.evidence) if c and c.result in groups else ("無法判斷", "本次會議沒有提到")
-        groups[result].append(f"・{t.get('owner')}：{t.get('task')}\n  └ {ev}")
-    out = [f"🔁 上次待辦追蹤\n上次：{prev.get('meeting_title')}（{prev.get('meeting_date') or '未指定'}）\n"
-           f"本次：{cur.get('meeting_title')}（{cur.get('meeting_date') or '未指定'}）"]
-    for k, emoji in (("已完成", "✅"), ("未完成", "⏳"), ("無法判斷", "❔")):
-        if groups[k]:
-            out.append(f"\n{emoji} {k}（{len(groups[k])}）\n" + "\n".join(groups[k]))
+        groups[result].append((t, plain(ev)))
     new = [cur_list[n - 1] for n in res.new_task_nos
            if 1 <= n <= len(cur_list) and cur_list[n - 1].get("status") != "已完成"]
-    if new:
-        out.append(f"\n🆕 本次新增（{len(new)}）\n" + "\n".join(f"・{t.get('owner')}：{t.get('task')}" for t in new))
-    return plain("\n".join(out))
+    from line_bot.cards import follow_card                    # V3：待辦追蹤卡
+    return [follow_card(prev, cur, groups, new)], AFTER_RECORD
 
 
 # ================================================================ 修改會議紀錄與待辦（B0）
@@ -945,10 +939,8 @@ async def on_audio(ctx: Ctx, path, duration_ms, name: str) -> str:
     await queue.put((ctx, path, name))
     est = seconds * WHISPER_RTF + 8                     # 轉錄＋Gemini 分析＋存庫（實測 7–14 秒的語音約 8 秒）
     wait = f"約 {math.ceil(est / 10) * 10} 秒" if est < 60 else f"約 {math.ceil(est / 60)} 分鐘"
-    msg = f"🎙️ 收到{name}（{fmt_len(seconds)}），正在整理，{wait}後傳給你。"
-    if ahead:
-        msg += f"\n前面還有 {ahead} 個檔案在排隊，請稍等。"
-    return msg
+    from line_bot.cards import processing_card                # V5：處理中小卡
+    return [processing_card(name, fmt_len(seconds), wait, ahead)]
 
 
 NEXT_TIP = "\n\n👉 點「📋 待辦」打勾，聽錯的地方按「✏️ 修改」更正"
