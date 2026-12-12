@@ -97,6 +97,7 @@ class Ctx:
     source_type: str            # "user"（一對一）/ "group" / "room"
     user_id: str | None
     space_id: str
+    mentioned: bool = False     # 群組裡有沒有 @ 到 Bot
 
     @property
     def is_group(self) -> bool:
@@ -116,6 +117,20 @@ def ctx_from(event) -> Ctx:
     else:
         space = src.user_id
     return Ctx(src.type, getattr(src, "user_id", None), space)
+
+
+def strip_self_mention(msg) -> tuple[str, bool]:
+    """群組訊息裡有 @Bot 的話，把那段 @名字 拿掉，回傳 (剩下的文字, 有沒有 @Bot)。
+    LINE 的 index／length 是用 UTF-16 算的，所以照 UTF-16 切（有 emoji 時才不會切錯）。"""
+    text = msg.text
+    mentionees = (msg.mention.mentionees if getattr(msg, "mention", None) else None) or []
+    selfs = [m for m in mentionees if getattr(m, "is_self", False)]
+    if not selfs:
+        return text, False
+    u16 = text.encode("utf-16-le")
+    for m in sorted(selfs, key=lambda m: m.index, reverse=True):
+        u16 = u16[:m.index * 2] + u16[(m.index + m.length) * 2:]
+    return u16.decode("utf-16-le").strip(), True
 
 
 # ---------------------------------------------------------------- LINE API（reply / push / 下載）
@@ -233,10 +248,11 @@ def make_line_app(on_text, on_audio, title: str = "LINE Bot", on_follow=None, on
 
             msg = event.message
             if isinstance(msg, TextMessageContent):
-                print(f"\n📩 {ctx.short} 文字：{msg.text[:60]}", flush=True)
+                text, ctx.mentioned = strip_self_mention(msg)
+                print(f"\n📩 {ctx.short} 文字{'（@Bot）' if ctx.mentioned else ''}：{msg.text[:60]}", flush=True)
                 if not ctx.is_group:
                     await line.loading(ctx.space_id, loading_seconds)
-                out = await on_text(ctx, msg.text)
+                out = await on_text(ctx, text)
             elif isinstance(msg, (AudioMessageContent, FileMessageContent)):
                 if isinstance(msg, FileMessageContent):
                     suffix = pathlib.Path(msg.file_name).suffix.lower()

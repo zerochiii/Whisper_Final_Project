@@ -70,7 +70,7 @@ line.default_quick = MAIN_BUTTONS
 HELP = ("我是 AI 會議助手 🤖\n\n"
         "🎙️ 傳語音訊息或音檔（.m4a、.mp3、.wav）：我會轉成逐字稿、整理成會議紀錄，完成後傳給你\n"
         "📝 紀錄：內容……　直接把文字當會議內容整理\n"
-        "❓ 直接問問題，例如「誰負責前端？」（群組裡請用「問」開頭或「？」結尾）\n"
+        "❓ 直接問問題，例如「誰負責前端？」（群組裡請 @我，或用「問」開頭、「？」結尾）\n"
         "📋 待辦：列出還沒完成的待辦事項\n"
         "🔁 待辦追蹤：比對最近兩次會議，上次的待辦完成了沒\n"
         "📝 最新會議：最近一次會議的完整紀錄\n"
@@ -579,7 +579,7 @@ async def on_text(ctx: Ctx, text: str):
     if t in ("最新會議", "上次會議", "最近一次會議"):
         return latest_text(ctx.space_id)
     if t in ("查詢過去會議", "查詢", "問問題"):
-        tip = "請點下面的常見問題，或直接打字問我" + ("（群組裡請用「問」開頭或「？」結尾）" if ctx.is_group else "") + "："
+        tip = "請點下面的常見問題，或直接打字問我" + ("（群組裡請 @我，或用「問」開頭、「？」結尾）" if ctx.is_group else "") + "："
         return tip, QUESTION_BUTTONS
     if t in ("待辦追蹤", "上次待辦", "上次的待辦完成了嗎？", "上次的待辦完成了嗎"):
         return await asyncio.to_thread(follow_up, ctx.space_id)
@@ -600,7 +600,7 @@ async def on_text(ctx: Ctx, text: str):
             return "請在「紀錄：」後面貼上會議內容，例如：\n紀錄：今天決定下週三交報告，又台負責簡報。"
         record, _, t2 = await asyncio.to_thread(process_transcript, ctx.space_id, body, "text")
         return (DUP_NOTE if t2.get("重複") else "") + format_record(record)
-    if ctx.is_group and not (t.startswith("問") or t.endswith(("?", "？"))):
+    if ctx.is_group and not (ctx.mentioned or t.startswith("問") or t.endswith(("?", "？"))):
         return None                                   # 群組裡的一般聊天不回
     question = re.sub(r"^問\s*[:：]?\s*", "", t)
     return await asyncio.to_thread(ask, ctx.space_id, question)
