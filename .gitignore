@@ -19,3 +19,6 @@ meetings/
 *.m4a
 
 .DS_Store
+# LINE Bot（NLP 期末新增）
+data/
+logs/
