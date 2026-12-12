@@ -109,10 +109,11 @@ def analyze_with_gemini(transcript: str) -> MeetingRecord:
     client = genai.Client(api_key=api_key)
     prompt = build_prompt(transcript)
 
-    # 先用品質較好的 flash，失敗時改用 flash-lite
+    # 先用 gemini-3.5-flash-lite，失敗時改用 gemini-3.1-flash-lite
+    # （NLP 期末修改：gemini-2.5-flash 已停用，2026/12/1 起自動轉給 3.5-flash-lite）
     models = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
     ]
 
     last_error = None

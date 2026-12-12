@@ -74,7 +74,7 @@ def query(question: str) -> str:
     )
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash-lite",
+        model="gemini-3.5-flash-lite",  # NLP 期末修改：原為 gemini-2.5-flash-lite
         contents=prompt
     )
 

@@ -1,0 +1,18 @@
+GEMINI_API_KEY：✅ 已設定，長度 39
+
+== 帳號可用的 flash-lite／embedding 模型 ==
+   gemini-2.5-flash-lite
+   gemini-3.1-flash-lite
+   gemini-3.1-flash-lite-image
+   gemini-3.5-flash-lite
+   gemini-embedding-001
+   gemini-embedding-2
+   （共 29 個模型）
+
+== 實際呼叫 generate_content ==
+✅ gemini-3.5-flash-lite：0.9s → 你好！
+✅ gemini-3.1-flash-lite：1.1s → 你好！請問有什麼我可以幫你的嗎？
+✅ gemini-2.5-flash：0.7s → 你好！
+
+== 實際呼叫 embed_content ==
+✅ gemini-embedding-001：0.4s，向量維度 3072
